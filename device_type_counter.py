@@ -5,10 +5,15 @@ Uses Resensys API to get accurate device type information and count
 sensors by type for report generation.
 """
 
+from resensys_hosts import API_ROOT
+
 import os
 import requests
+import urllib3
 from typing import Dict, List
 from dotenv import load_dotenv
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 load_dotenv()
 API_KEY = os.getenv("API_KEY")
@@ -17,30 +22,40 @@ resensys_header = {
     "X-API-Key": API_KEY
 }
 
+_device_type_cache: Dict[str, Dict] = {}
+
 
 def get_device_type(did: str) -> Dict:
     """Get device type information from Resensys API.
-    
+
+    Results are cached in memory to avoid duplicate API calls
+    for the same device across multiple bridges.
+
     Args:
         did: Device ID
-        
+
     Returns:
         Dictionary containing device type information including
         code_name, product_name, product_description, etc.
     """
+    if did in _device_type_cache:
+        return _device_type_cache[did]
+
     payload = {"did": did}
     try:
         r = requests.post(
-            "https://api.resensys.cloud/api/v3/device_type",
+            f"{API_ROOT}/device_type",
             headers=resensys_header,
             json=payload,
             timeout=15,
+            verify=False,
         )
         r_json = r.json()
+        _device_type_cache[did] = r_json
         return r_json
     except Exception as e:
         print(f"Error getting device type for {did}: {e}")
-    
+
     return dict()
 
 

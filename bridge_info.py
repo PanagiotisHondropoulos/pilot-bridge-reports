@@ -8,8 +8,12 @@ docx placeholder replacement.
 
 from __future__ import annotations
 
+from resensys_hosts import BRIDGES_API_URL, PORTAL_LOGIN_URL, PORTAL_REGISTRATION_URL, PORTAL_SITENAME_URL, portal_graph_referer
+
 import json
+import os
 import re
+from pathlib import Path
 from typing import Any, Dict
 
 import requests
@@ -20,24 +24,183 @@ except ImportError:
     _ProjTransformer = None
 
 # ---------------------------------------------------------------------------
+# Manual Pilot_Date_Start / Pilot_Date_Finish overrides
+# (DB stores day/month swapped for these bridges; correct values here)
+# ---------------------------------------------------------------------------
+_MANUAL_PILOT_DATE_OVERRIDES: dict[str, tuple[str, str]] = {
+    "ΒΟΑ_001_ΦΟΝ": ("2026-04-03", "2026-06-03"),
+}
+
+
+# ---------------------------------------------------------------------------
+# Manual Monthly_1_Date_Start overrides (from Monthly Reports-progress.xlsx Col F)
+# ---------------------------------------------------------------------------
+_MANUAL_MONTHLY_DATE_OVERRIDES: dict[str, str] = {
+    "ΗΠΕ_004_ΚΟΝ": "2026-03-08",
+    "ΗΠΕ_005_ΣΠΗ": "2026-03-06",
+    "ΗΠΕ_006_ΑΓΙ": "2026-03-10",
+    "ΗΠΕ_011_ΚΟΡ": "2026-04-04",
+    "ΗΠΕ_013_ΠΑΛ": "2026-04-07",
+    "ΗΠΕ_014_ΠΕΡ": "2026-04-06",
+    "ΗΠΕ_015_ΤΖΑ": "2026-04-02",
+    "ΚΡ_005_ΔΕΜ": "2025-09-30",
+    "ΚΡ_006_ΠΟΜ": "2025-09-29",
+    "ΚΡ_010_ΤΑΥ": "2025-11-03",
+    "ΚΡ_011_ΚΑΡ": "2025-10-12",
+    "ΔΕ_008_ΣΠΟ": "2025-01-11",
+    "ΔΕ_013_ΠΕΙ": "2025-11-08",
+    "ΔΕ_014_ΚΑΒ": "2025-08-10",
+    "ΝΟΑ_001_ΓΑΙ": "2026-04-02",
+    "ΝΟΑ_002_ΦΟΝ": "2026-04-03",
+    "ΝΟΑ_003_ΑΣΚ": "2026-04-05",
+    "ΝΟΑ_004_ΚΗΠ": "2026-04-07",
+    "ΝΟΑ_005_ΤΡΑ": "2026-03-24",
+    "ΝΟΑ_006_ΑΦΑ": "2026-03-27",
+    "ΝΟΑ_007_ΛΟΥ": "2026-03-30",
+    "ΝΟΑ_008_ΚΟΛ": "2026-03-22",
+    "ΝΟΑ_009_ΣΚΟ": "2026-04-09",
+    "ΝΟΑ_010_ΛΑΧ": "2026-04-11",
+    "ΝΟΑ_011_ΓΕΝ": "2026-04-12",
+    "ΝΟΑ_012_ΦΙΛ": "2026-04-25",
+    "ΝΟΑ_013_ΧΑΛ": "2026-04-21",
+    "ΝΟΑ_014_ΜΕΣ": "2026-04-19",
+    "ΝΟΑ_015_ΤΙΓ": "2026-04-23",
+    "ΒΟΑ_001_ΦΟΝ": "2026-04-06",
+    "ΒΟΑ_002_ΣΤΑ": "2026-04-29",
+    "ΒΟΑ_003_ΑΓΕ": "2026-03-25",
+    "ΒΟΑ_004_ΕΥ1": "2026-03-27",
+    "ΒΟΑ_005_ΕΥ2": "2026-03-30",
+    "ΒΟΑ_006_ΣΕΔ": "2026-04-02",
+    "ΒΟΑ_007_ΠΕΤ": "2026-05-03",
+    "ΒΟΑ_008_ΗΡΑ": "2026-04-16",
+    "ΒΟΑ_009_ΣΙΔ": "2026-05-03",
+    "ΒΟΑ_010_ΣΤΕ": "2026-05-03",
+    "ΒΟΑ_013_ΒΑΡ": "2026-05-03",
+    "ΒΟΑ_011_ΔΕΗ": "2026-04-09",
+    "ΒΟΑ_012_ΚΟΚ": "2026-04-11",
+    "ΑΜΘ_008_ΤΡΕ": "2026-04-17",
+    "ΑΜΘ_009_ΜΑΚ": "2026-04-18",
+    "ΑΜΘ_010_ΑΡΔ": "2026-04-19",
+    "ΑΜΘ_011_ΔΙΔ": "2026-04-20",
+    "ΑΜΘ_012_ΕΡΥ": "2026-04-21",
+    "ΑΜΘ_013_ΚΥΠ": "2026-04-24",
+    "ΑΜΘ_014_ΝΕΣ": "2026-04-04",
+    "ΑΜΘ_015_ΕΙΣ": "2026-04-05",
+    "ΑΜΘ_016_ΛΙΜ": "2026-04-06",
+    "ΑΜΘ_017_ΕΞΟ": "2026-04-07",
+    "ΑΜΘ_018_ΔΟΞ": "2026-04-10",
+    "ΑΜΘ_019_ΚΑΛ": "2026-04-11",
+    "ΑΜΘ_020_ΝΕΥ": "2026-04-12",
+    "ΚΜΑ_001_Β01": "2026-05-02",
+    "ΚΜΑ_002_Β07": "2026-05-03",
+    "ΚΜΑ_003_Β08": "2026-05-01",
+    "ΙΟΝ_007_ΑΓΟ": "2026-04-28",
+    "ΙΟΝ_008_ΚΕΦ": "2026-04-25",
+    "ΙΟΝ_009_ΞΙΦ": "2026-04-27",
+    "ΙΟΝ_010_ΜΚΑ": "2026-04-28",
+    "ΙΟΝ_011_ΧΕΙ": "2026-05-01",
+    "ΙΟΝ_012_ΠΟΡ": "2026-05-03",
+    "ΑΤΤ_036_ΚΟΣ": "2025-07-09",
+    "ΠΕΛ_010_ΜΑΓ": "2026-02-21",
+    "ΠΕΛ_015_ΥΦΙ": "2026-03-05",
+    "ΠΕΛ_016_ΠΟΡ": "2026-03-04",
+    "ΠΕΛ_017_ΚΑΣ": "2026-03-14",
+    "ΠΕΛ_018_ΧΚΜ": "2026-04-28",
+}
+
+
+def _apply_monthly_date_overrides(data: Dict[str, Any], code_name: str) -> None:
+    if code_name not in _MANUAL_MONTHLY_DATE_OVERRIDES:
+        return
+    new_date = _MANUAL_MONTHLY_DATE_OVERRIDES[code_name]
+    for region in data.get("regions", []):
+        for bridge in region.get("bridges", []):
+            for site in bridge.get("sites", []):
+                for sensor in site.get("sensors", []):
+                    sensor["Monthly_1_Date_Start"] = new_date
+
+
+def _apply_pilot_date_overrides(data: Dict[str, Any], code_name: str) -> None:
+    if code_name not in _MANUAL_PILOT_DATE_OVERRIDES:
+        return
+    new_start, new_finish = _MANUAL_PILOT_DATE_OVERRIDES[code_name]
+    for region in data.get("regions", []):
+        for bridge in region.get("bridges", []):
+            for site in bridge.get("sites", []):
+                for sensor in site.get("sensors", []):
+                    sensor["Pilot_Date_Start"] = new_start
+                    sensor["Pilot_Date_Finish"] = new_finish
+
+
+# ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-API_URL = "https://lms4.globiled.com/Bridges_api/bridges_api_new.php"
+API_URL = BRIDGES_API_URL
 
-RESENSYS_LOGIN_URL = "https://resensys.net:8443/login"
-RESENSYS_REGISTRATION_URL = "https://resensys.net:8443/api/v2/registration2"
-RESENSYS_USERNAME = "Vassilis"
-RESENSYS_PASSWORD = "eFPcZ9F32c3K"
+# ---------------------------------------------------------------------------
+# Region code prefixes recognised in code_names like "ΔΜΑ_ΒΕΘ15α_Γ002".
+# Used only as a fallback: if the API returns 404 for such a name, retry
+# without the prefix (e.g. "ΒΕΘ15α_Γ002") since some bridges are stored in
+# the API without the region prefix.
+# ---------------------------------------------------------------------------
+KNOWN_REGION_CODES = {
+    "ΑΤΤ", "ΚΜΑ", "ΘΕΣ", "ΣΤΕ", "ΙΟΝ", "ΠΕΛ", "ΑΜΘ", "ΒΟΑ", "ΚΡ", "ΝΟΑ",
+    "ΔΜΑ", "ΔΕ", "ΗΠΕ",
+}
+
+RESENSYS_LOGIN_URL = PORTAL_LOGIN_URL
+RESENSYS_REGISTRATION_URL = PORTAL_REGISTRATION_URL
+
+# Credentials come from secrets/.env (never hardcode them)
+_resensys_env = Path(__file__).parent / "secrets" / ".env"
+if _resensys_env.exists():
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(_resensys_env)
+    except ImportError:
+        pass
+
+RESENSYS_USERNAME = os.getenv("RESENSYS_USERNAME", "")
+RESENSYS_PASSWORD = os.getenv("RESENSYS_PASSWORD", "")
 
 
 # ---------------------------------------------------------------------------
 # Data fetching
 # ---------------------------------------------------------------------------
 def fetch_bridge(code_name: str, timeout: int = 30) -> Dict[str, Any]:
-    """Call the bridge API and return parsed JSON."""
+    """Call the bridge API and return parsed JSON.
+
+    If the API returns 404 and the code_name starts with a known region
+    code prefix (e.g. "ΔΜΑ_ΒΕΘ15α_Γ002"), retry without the prefix
+    (e.g. "ΒΕΘ15α_Γ002") since some bridges are stored that way.
+
+    Applies MANUAL_MONTHLY_DATE_OVERRIDES to sensor Monthly_1_Date_Start
+    and MANUAL_PILOT_DATE_OVERRIDES to Pilot_Date_Start / Pilot_Date_Finish
+    before returning, so downstream consumers see the corrected dates.
+    """
     resp = requests.get(API_URL, params={"code_name": code_name}, timeout=timeout)
+
+    if resp.status_code == 404:
+        parts = code_name.split("_")
+        if len(parts) >= 2 and parts[0] in KNOWN_REGION_CODES:
+            fallback_name = "_".join(parts[1:])
+            print(f"     ! 404 for {code_name} - retrying without region prefix: {fallback_name}")
+            fallback_resp = requests.get(API_URL, params={"code_name": fallback_name}, timeout=timeout)
+            if fallback_resp.status_code == 200:
+                data_fb = fallback_resp.json()
+                region_ok = all(
+                    region.get("region_code") == parts[0]
+                    for region in data_fb.get("regions", [])
+                )
+                if region_ok:
+                    print(f"     [OK] fallback matched region {parts[0]} for {code_name}")
+                    resp = fallback_resp
+
     resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
+    _apply_monthly_date_overrides(data, code_name)
+    _apply_pilot_date_overrides(data, code_name)
+    return data
 
 
 def fetch_site_ids(code_name: str, timeout: int = 30) -> list[str]:
@@ -75,7 +238,7 @@ def resensys_login(
             m = _re.search(r'name="csrfmiddlewaretoken"\s+value="([^"]+)"', r0.text)
             csrf_form_token = m.group(1) if m else csrftoken_cookie
             # Step 2: POST to /login/ using form token
-            login_post_url = "https://resensys.net:8443/login/"
+            login_post_url = PORTAL_LOGIN_URL + "/"
             r1 = session.post(
                 login_post_url,
                 data={"username": username, "password": password, "csrfmiddlewaretoken": csrf_form_token, "next": "/"},
@@ -110,14 +273,14 @@ def get_site_name(
     timeout: int = 30,
 ) -> Dict[str, Any]:
     """POST to Resensys ajax/getSiteName/ and return parsed JSON."""
-    url = "https://resensys.net:8443/ajax/getSiteName/"
+    url = PORTAL_SITENAME_URL
     r = session.post(
         url,
         data={"username": username, "SID": site_id},
         headers={
             "X-CSRFToken": csrftoken,
             "X-Requested-With": "XMLHttpRequest",
-            "Referer": f"https://resensys.net:8443/graph/{site_id}/",
+            "Referer": portal_graph_referer(site_id),
         },
         timeout=timeout,
         verify=False,

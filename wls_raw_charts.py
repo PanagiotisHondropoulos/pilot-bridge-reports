@@ -5,6 +5,8 @@ a blue line chart as {sensor_name}_wls.png in the graphs directory.
 """
 from __future__ import annotations
 
+from resensys_hosts import PORTAL_BASE, PORTAL_PLOT_URL, portal_graph_referer
+
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,8 +16,10 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import requests
 
+from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
 
-RESENSYS_PLOT_URL = "https://resensys.net:8443/ajax/plot_if_active/"
+
+RESENSYS_PLOT_URL = PORTAL_PLOT_URL
 USERNAME = "Vassilis"
 
 
@@ -28,9 +32,7 @@ def _fetch_wls_data(sensor: dict, session: requests.Session, csrftoken: str) -> 
     pilot_finish = sensor.get("Pilot_Date_Finish") or sensor.get("pilot_date_finish", "")
 
     if not pilot_start or not pilot_finish:
-        now = datetime.utcnow()
-        end_dt = now
-        start_dt = now - timedelta(days=1)
+        raise ValueError(f"Missing pilot dates for WLS sensor {sensor.get('Code_name', device_id)} (Pilot_Date_Start / Pilot_Date_Finish required)")
     else:
         start_dt = datetime.strptime(pilot_start, "%Y-%m-%d")
         end_dt = datetime.strptime(pilot_finish, "%Y-%m-%d")
@@ -65,15 +67,20 @@ def _fetch_wls_data(sensor: dict, session: requests.Session, csrftoken: str) -> 
     headers = {
         "X-CSRFToken": csrftoken,
         "X-Requested-With": "XMLHttpRequest",
-        "Referer": f"https://resensys.net:8443/graph/{site_id}/",
-        "Origin": "https://resensys.net:8443",
+        "Referer": portal_graph_referer(site_id),
+        "Origin": PORTAL_BASE,
         "Accept": "application/json, text/javascript, */*; q=0.01",
     }
 
     code_name = sensor.get("Code_name") or sensor.get("code_name", device_id)
     try:
         print(f"  Fetching WLS Distance_Avr-S data for {code_name}...")
-        response = session.post(RESENSYS_PLOT_URL, data=form_data, headers=headers, timeout=60)
+        acquire_slot()
+        try:
+            wait_for_gap()
+            response = session.post(RESENSYS_PLOT_URL, data=form_data, headers=headers, timeout=60, verify=False)
+        finally:
+            release_slot()
         response.raise_for_status()
         data = response.json()
 
@@ -150,7 +157,7 @@ def generate_wls_charts(
     """Fetch and chart all waterlevel sensors. Returns list of saved chart paths."""
     wls_sensors = [
         s for s in sensors
-        if s.get("type", "").lower() == "waterlevel"
+        if (s.get("type") or "").lower() == "waterlevel"
     ]
 
     if not wls_sensors:

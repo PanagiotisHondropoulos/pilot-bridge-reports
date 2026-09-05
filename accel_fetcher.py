@@ -1,5 +1,15 @@
-"""Acceleration data fetching from Resensys API."""
+"""
+[DEPRECATED] Acceleration data fetching from Resensys AJAX API.
+
+This module is no longer used in the main pipeline.
+It has been replaced by sensor_data.py which uses the REST API
+and avoids duplicate data fetching.
+
+Kept for reference or standalone use only.
+"""
 from __future__ import annotations
+
+from resensys_hosts import PORTAL_BASE, PORTAL_PLOT_URL, portal_graph_referer
 
 import time
 import warnings
@@ -12,6 +22,8 @@ import urllib3
 
 from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
 
+import api_bytes_tracker
+
 warnings.filterwarnings("ignore", category=urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -21,11 +33,13 @@ def fetch_acceleration_axis(
     device_id: str,
     site_id: str,
     axis: str = "HPA-Z",
-    start_date: str = "2025-06-06",
-    end_date: str = "2025-08-06",
+    start_date: str = "",
+    end_date: str = "",
 ) -> pd.DataFrame | None:
+    if not start_date or not end_date:
+        raise ValueError("start_date and end_date are required (Pilot_Date_Start / Pilot_Date_Finish)")
     """Fetch acceleration data from Resensys API for a specific axis (HPA-X, HPA-Y, HPA-Z)."""
-    url = "https://resensys.net:8443/ajax/plot_if_active/"
+    url = PORTAL_PLOT_URL
 
     start_dt = datetime.strptime(start_date, "%Y-%m-%d")
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
@@ -59,29 +73,39 @@ def fetch_acceleration_axis(
     headers = {
         'X-CSRFToken': csrf_token,
         'X-Requested-With': 'XMLHttpRequest',
-        'Referer': f'https://resensys.net:8443/graph/{site_id}/',
-        'Origin': 'https://resensys.net:8443',
+        'Referer': portal_graph_referer(site_id),
+        'Origin': PORTAL_BASE,
         'Accept': 'application/json, text/javascript, */*; q=0.01'
     }
 
-    max_attempts = 10
+    import random
+    max_attempts = 3
     sleep_time = 1
     last_exc: Exception | None = None
 
     for attempt in range(max_attempts):
         try:
             print(f"    Fetching {axis} for device {device_id}... (attempt {attempt + 1}/{max_attempts})")
-            
+
             acquire_slot()
             try:
                 wait_for_gap()
-                time.sleep(sleep_time)
                 response = session.post(url, data=form_data, headers=headers, timeout=120, verify=False)
+                api_bytes_tracker.add_bytes(len(response.content))
+
+                if response.status_code == 204:
+                    print(f"      HTTP 204 (no data) — skipping retries")
+                    return None
+
+                if response.status_code >= 400 and response.status_code < 500:
+                    print(f"      Client error {response.status_code} (not retryable)")
+                    return None
+
                 response.raise_for_status()
                 data = response.json()
             finally:
                 release_slot()
-            
+
             if 'data_page_json' not in data:
                 return None
             raw_x = data.get('raw_x', [])
@@ -95,11 +119,13 @@ def fetch_acceleration_axis(
         except Exception as e:
             last_exc = e
             print(f"      Error: {e}")
-            sleep_time *= 2
             if attempt < max_attempts - 1:
-                print(f"      Retrying in {sleep_time} seconds...")
-                time.sleep(sleep_time)
-    
+                sleep_time *= 2
+                jitter = random.uniform(0.5, 1.5)
+                actual_sleep = sleep_time * jitter
+                print(f"      Retrying in {actual_sleep:.1f} seconds...")
+                time.sleep(actual_sleep)
+
     print(f"      Giving up after {max_attempts} attempts")
     return None
 
@@ -110,9 +136,11 @@ def process_bridge_acceleration(
     session: requests.Session,
     csrf_token: str,
     out_dir: Path,
-    start_date: str = "2025-06-06",
-    end_date: str = "2025-08-06",
+    start_date: str = "",
+    end_date: str = "",
 ) -> Path | None:
+    if not start_date or not end_date:
+        raise ValueError("start_date and end_date are required (Pilot_Date_Start / Pilot_Date_Finish)")
     """Fetch acceleration data for all AC sensors and create CSV + charts."""
     import matplotlib
     matplotlib.use('Agg')
@@ -135,8 +163,6 @@ def process_bridge_acceleration(
         return None
 
     print(f"  Processing {len(accel_sensors)} acceleration sensor(s)")
-    for i, s in enumerate(accel_sensors):
-        print(f"    [{i}] Code_name='{s.get('Code_name')}', code_name='{s.get('code_name')}', device_id='{s.get('device_id')}'")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     rows = []

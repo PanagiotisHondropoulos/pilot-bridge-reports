@@ -1,3 +1,14 @@
+"""
+[DEPRECATED] Deformation report section using AJAX-based Resensys API.
+
+This module is no longer used in the main pipeline.
+It has been replaced by sensor_data.py which uses the REST API
+and avoids duplicate data fetching.
+
+Kept for reference or standalone use only.
+"""
+
+from resensys_hosts import BRIDGES_API_URL, PORTAL_BASE, PORTAL_PLOT_URL, portal_graph_referer
 import re
 import threading
 import time
@@ -12,33 +23,33 @@ import sys
 import os
 from pathlib import Path
 
-# Global rate limiter to prevent parallel overload
-_MAX_CONCURRENT_REQUESTS = 3
-_request_semaphore = threading.Semaphore(_MAX_CONCURRENT_REQUESTS)
-_last_request_time = 0
-_request_lock = threading.Lock()
-_MIN_REQUEST_INTERVAL = 1.0  # Minimum seconds between requests
+from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
+
+from temp_utils import detect_and_convert_celsius
 
 class DeformationReportSection:
     """Handles section 1.1.1 - Καταγραφές παραμόρφωσης (Deformation Records)"""
     
     def __init__(self):
-        # Read bridge name from bridges.txt
-        with open(r'C:\Users\drakaki\Opsis\BridgeReport\bridges.txt', 'r', encoding='utf-8') as f:
-            bridge_name = f.read().strip()
+        # Read bridge name from bridges.txt (relative path)
+        bridges_txt = Path(__file__).parent / 'bridges.txt'
+        if bridges_txt.exists():
+            bridge_name = bridges_txt.read_text(encoding='utf-8').strip()
+        else:
+            bridge_name = ''
         print(f"Bridge name: {bridge_name}")
         self.bridge_name = bridge_name
-        self.api_url = f"https://lms4.globiled.com/Bridges_api/bridges_api_new.php?code_name={bridge_name}"
-        self.resensys_url = "https://resensys.net:8443/ajax/plot_if_active/"
+        self.api_url = f"{BRIDGES_API_URL}?code_name={bridge_name}"
+        self.resensys_url = PORTAL_PLOT_URL
         self.sensor_data = []
         self.stats_data = []
         self.acceleration_stats_data = []
         
-        # Date range configuration - from API sensor data
+        # Date range configuration - populated from API sensor data
         self.date_config = {
             "Finish_time": "04:11:00",
-            "Pilot_Date_Start": "2025-06-06",
-            "Pilot_Date_Finish": "2025-08-06"
+            "Pilot_Date_Start": "",
+            "Pilot_Date_Finish": ""
         }
         
         # Resensys credentials and settings
@@ -160,34 +171,46 @@ class DeformationReportSection:
             headers = {
                 'X-CSRFToken': self.csrf_token,
                 'X-Requested-With': 'XMLHttpRequest',
-                'Referer': f'https://resensys.net:8443/graph/{site_id}/',
-                'Origin': 'https://resensys.net:8443',
+                'Referer': portal_graph_referer(site_id),
+                'Origin': PORTAL_BASE,
                 'Accept': 'application/json, text/javascript, */*; q=0.01'
             }
             
-            # Global rate limiting
-            global _last_request_time
-            with _request_semaphore:
-                with _request_lock:
-                    now = time.time()
-                    time_since_last = now - _last_request_time
-                    if time_since_last < _MIN_REQUEST_INTERVAL:
-                        time.sleep(_MIN_REQUEST_INTERVAL - time_since_last)
-                    _last_request_time = time.time()
-                
-                response = self.session.post(self.resensys_url, data=form_data, headers=headers, timeout=60)
-                response.raise_for_status()
+            # Rate limiting via shared api_rate_limiter
+            max_attempts = 3
+            retry_sleep = 1
+            last_exc = None
+            data = None
+            for attempt in range(max_attempts):
+                try:
+                    acquire_slot()
+                    try:
+                        wait_for_gap()
+                        response = self.session.post(self.resensys_url, data=form_data, headers=headers, timeout=60, verify=False)
+                    finally:
+                        release_slot()
+
+                    if response.status_code == 204:
+                        print(f"    HTTP 204 (no data) for {measurement_type}")
+                        return None
+                    if response.status_code >= 400 and response.status_code < 500:
+                        print(f"    Client error {response.status_code} (not retryable)")
+                        return None
+
+                    response.raise_for_status()
+                    data = response.json()
+                    break
+                except Exception as e:
+                    last_exc = e
+                    if attempt < max_attempts - 1:
+                        print(f"    Retry {attempt + 1}/{max_attempts} for {measurement_type}: {e}")
+                        time.sleep(retry_sleep)
+                        retry_sleep *= 2
+                    else:
+                        print(f"    Error fetching data after {max_attempts} attempts: {e}")
+                        return None
             
-            # Check response content before parsing JSON
-            if not response.text or response.text.strip() == '':
-                print(f"    Empty response from Resensys")
-                return None
-            
-            try:
-                data = response.json()
-            except json.JSONDecodeError as e:
-                print(f"    JSON decode error: {e}")
-                print(f"    Response text (first 200 chars): {response.text[:200]}")
+            if data is None:
                 return None
             
             if 'data_page_json' not in data:
@@ -282,19 +305,23 @@ class DeformationReportSection:
             )
             
             if df_temp is not None and not df_temp.empty:
-                # Convert Fahrenheit to Celsius before calculating stats
-                df_temp_c = df_temp.copy()
-                df_temp_c['value'] = (df_temp_c['value'] - 32) * 5 / 9
+                df_temp_c, detected_unit = detect_and_convert_celsius(
+                    df_temp,
+                    sensor_name=sensor.get("code_name", ""),
+                    bridge_name=self.bridge_name,
+                    # This fetch requests unit="F" a few lines up and the
+                    # endpoint answers in Fahrenheit regardless, so the unit
+                    # is known here -- no need to infer it from the values.
+                    value_field="Internal Temperature(F)",
+                )
                 temp_stats = self.calculate_stats(df_temp_c)
                 if temp_stats:
-                    temp_stats['sensor'] = sensor['code_name']
-                    temp_stats['site_id'] = sensor['site_id']
-                    temp_stats['device_id'] = sensor['device_id']
-                    temp_stats['data'] = df_temp_c
-                    temp_stats['type'] = 'temperature'
-                    # Add to temp stats list
+                    temp_stats["sensor"] = sensor["code_name"]
+                    temp_stats["site_id"] = sensor["site_id"]
+                    temp_stats["device_id"] = sensor["device_id"]
+                    temp_stats["data"] = df_temp_c
+                    temp_stats["type"] = "temperature"
                     temp_stats_list.append(temp_stats)
-                    # Create the chart (pass original F data, chart converts internally)
                     self.create_temperature_chart(df_temp, sensor, temp_stats)
         
         self.stats_data = stats_list
@@ -637,27 +664,6 @@ class DeformationReportSection:
 
         print(f"    Saved acceleration chart: {filename.name}")
 
-    def save_acceleration_stats_csv(self):
-        """Save acceleration stats to CSV in the output dir."""
-        if not self.acceleration_stats_data:
-            return
-        rows = [
-            {
-                'Αισθητήρας': s['sensor'],
-                'Μέσος όρος (mg)': round(s['mean'], 3),
-                'Ελάχιστη τιμή (mg)': round(s['min'], 3),
-                'Μέγιστη τιμή (mg)': round(s['max'], 3),
-                'Ημερήσια διακύμανση': round(s['daily_variation'], 3),
-            }
-            for s in self.acceleration_stats_data
-        ]
-        df = pd.DataFrame(rows)
-        safe_name = re.sub(r"[^a-zA-Z0-9_\-.]+", "_", self.bridge_name)
-        csv_path = self.output_dir / f"{safe_name}_acceleration_stats.csv"
-        df.to_csv(csv_path, index=False, encoding='utf-8-sig')
-        print(f"    Saved acceleration stats CSV: {csv_path}")
-        return csv_path
-
     def generate_acceleration_table(self):
         """Generate the statistics table for section 1.1.2 acceleration"""
         print("\n" + "="*100)
@@ -752,7 +758,7 @@ class DeformationReportSection:
         # Step 9: Show chart locations
         self.show_chart_locations()
 
-        print(f"\n✓ Section 1.1.1 report complete!")
+        print(f"\n[OK] Section 1.1.1 report complete!")
         print(f"  - Processed {len(stats)} strain gauge sensors")
         # print(f"  - Processed {len(accel_stats)} acceleration sensors")
         print(f"  - Charts saved to: {self.output_dir}/")

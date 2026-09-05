@@ -1,11 +1,16 @@
 """
-High-rate acceleration chart generator (section 1.2.2).
+[DEPRECATED] High-rate acceleration chart generator.
+
+This module is no longer used in the main pipeline.
+Its functionality has been integrated into sensor_data.py which
+fetches HPA data and handles event detection in a single pass.
 
 Adapted from greece-reporting/accel_handler.py (save_highrate_plot2).
-Uses the Resensys REST API (data_acquire, DF=33000) to fetch HPA-Z data
-for accelerometer sensors and produces detection-style charts.
+Kept for reference or standalone use only.
 """
 from __future__ import annotations
+
+from resensys_hosts import API_ROOT
 
 import json
 import os
@@ -14,13 +19,18 @@ from pathlib import Path
 
 from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
 
+import api_bytes_tracker
+
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import urllib3
 import requests
 from matplotlib.ticker import AutoMinorLocator, FuncFormatter, MaxNLocator
 from dotenv import load_dotenv
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ---------------------------------------------------------------------------
 # EventSegmenter from smart_bridges_shm
@@ -41,7 +51,11 @@ except ImportError:
 secrets_dir = Path(__file__).parent / "secrets"
 load_dotenv(secrets_dir / ".env")
 API_KEY = os.getenv("API_KEY")
-RESENSYS_API_ROOT = "https://api.resensys.cloud/api/v3"
+RESENSYS_API_ROOT = API_ROOT
+
+# Shared session for HTTP keep-alive (connection pooling)
+_hpa_session = requests.Session()
+_hpa_session.verify = False
 
 
 # ---------------------------------------------------------------------------
@@ -49,12 +63,13 @@ RESENSYS_API_ROOT = "https://api.resensys.cloud/api/v3"
 # ---------------------------------------------------------------------------
 
 def _fetch_hpa_data(sid: str, did: str, t_start: str, t_end: str, axis: str = "HPA-Z",
-                    max_attempts: int = 10) -> dict:
+                    max_attempts: int = 3) -> dict:
     """Fetch HPA acceleration data via Resensys REST API for the given axis.
-
-    Uses sleep-first exponential backoff (mirrors standalone script logic).
+    Retries only on server errors (5xx) and network failures with exponential backoff.
+    Does NOT retry on HTTP 204, client errors (4xx), or empty responses.
     """
     import time
+    import random
 
     url = f"{RESENSYS_API_ROOT}/data_acquire"
     payload = json.dumps({
@@ -70,25 +85,56 @@ def _fetch_hpa_data(sid: str, did: str, t_start: str, t_end: str, axis: str = "H
     headers = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
 
     sleep_time = 1
-    n_attempts = 0
+    last_exc: Exception | None = None
     acquire_slot()
     try:
-        while True:
-            wait_for_gap()
-            time.sleep(sleep_time)
-            sleep_time *= 2
+        for attempt in range(max_attempts):
             try:
-                resp = requests.post(url, headers=headers, data=payload, timeout=120)
+                wait_for_gap()
+                resp = _hpa_session.post(url, headers=headers, data=payload, timeout=120, verify=False)
+                api_bytes_tracker.add_bytes(len(resp.content))
+
+                if resp.status_code == 204:
+                    print(f"    ! {axis}: HTTP 204 (no data) — skipping retries")
+                    return {"ok": False, "empty": True}
+
                 if resp.status_code in (502, 503, 504):
                     raise requests.HTTPError(f"{resp.status_code} Server Error", response=resp)
+
+                if resp.status_code >= 400 and resp.status_code < 500:
+                    print(f"    ! {axis}: client error {resp.status_code} (not retryable)")
+                    return {"ok": False, "error": f"HTTP {resp.status_code}"}
+
                 resp.raise_for_status()
-                return resp.json()
+                data = resp.json()
+                if not data or data == []:
+                    print(f"    ! {axis}: empty response — skipping retries")
+                    return {"ok": False, "empty": True}
+                return data
+
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code < 500:
+                    print(f"    ! {axis} client error (not retryable): {exc}")
+                    return {"ok": False, "error": str(exc)}
+                last_exc = exc
+                print(f"    ! {axis} attempt {attempt + 1}/{max_attempts} failed: {exc}")
+                if attempt < max_attempts - 1:
+                    jitter = random.uniform(0.5, 1.5)
+                    actual_sleep = sleep_time * jitter
+                    print(f"    ! {axis} retrying in {actual_sleep:.1f} seconds...")
+                    time.sleep(actual_sleep)
+                    sleep_time *= 2
             except Exception as exc:
-                n_attempts += 1
-                print(f"    ! {axis} attempt {n_attempts}/{max_attempts} failed: {exc}")
-                if n_attempts >= max_attempts:
-                    print(f"    ! {axis} giving up after {max_attempts} attempts")
-                    raise
+                last_exc = exc
+                print(f"    ! {axis} attempt {attempt + 1}/{max_attempts} failed: {exc}")
+                if attempt < max_attempts - 1:
+                    jitter = random.uniform(0.5, 1.5)
+                    actual_sleep = sleep_time * jitter
+                    print(f"    ! {axis} retrying in {actual_sleep:.1f} seconds...")
+                    time.sleep(actual_sleep)
+                    sleep_time *= 2
+        print(f"    ! {axis} giving up after {max_attempts} attempts")
+        raise last_exc if last_exc else Exception("Unknown error")
     finally:
         release_slot()
 
@@ -273,6 +319,9 @@ def _top_peak_windows(df: pd.DataFrame, n: int = 5, half_window: int = 500) -> l
     return windows
 
 
+from rms_event_detection import detect_events
+
+
 def _segment_events_from_df(df: pd.DataFrame) -> list:
     """Segment a (Time, Value) DataFrame into burst events using EventSegmenter."""
     if not _HAS_SEGMENTER:
@@ -296,10 +345,13 @@ def generate_accel_highrate_charts(
     graphs_dir: Path,
     pilot_start: str,
     pilot_end: str,
-) -> list[str]:
+) -> tuple[list[str], dict]:
     """
-    For each accelerometer sensor, fetch HPA-Z data via REST API and
+    For each accelerometer sensor, fetch HPA-X/Y/Z data via REST API and
     produce a high-rate detection-style chart (section 1.2.2).
+
+    Also extracts the HPA-Z measurement closest to 14:00 on the last pilot day
+    for use in the HPA quality table.
 
     Args:
         sensors: list of sensor dicts (must have 'type', 'device_id', 'site_id').
@@ -308,11 +360,11 @@ def generate_accel_highrate_charts(
         pilot_end: end date string, e.g. "2025-08-06".
 
     Returns:
-        list of saved chart file paths.
+        tuple of (list of saved chart file paths, dict of 14:00 HPA values per sensor).
     """
     if not API_KEY:
         print("  ! accel_highrate_charts: API_KEY not set, skipping")
-        return []
+        return [], {}
 
     accel_sensors = [
         s for s in sensors
@@ -322,12 +374,18 @@ def generate_accel_highrate_charts(
 
     if not accel_sensors:
         print("  ! accel_highrate_charts: no accelerometer sensors found")
-        return []
+        return [], {}
 
     t_start = f"{pilot_start} 00:00:00" if " " not in pilot_start else pilot_start
     t_end = f"{pilot_end} 23:59:59" if " " not in pilot_end else pilot_end
 
+    # Target datetime for 14:00 extraction
+    from datetime import datetime as _dt, timezone as _tz
+    _pilot_end_dt = _dt.strptime(pilot_end.split(" ")[0] if " " in pilot_end else pilot_end, "%Y-%m-%d")
+    _target_14h = _pilot_end_dt.replace(hour=14, minute=0, second=0, tzinfo=_tz.utc)
+
     saved = []
+    near_14h_values: dict = {}
     for sensor in accel_sensors:
         did = sensor.get("device_id", "")
         sid = sensor.get("site_id", "")
@@ -354,14 +412,46 @@ def generate_accel_highrate_charts(
                 print(f"    ! No data returned for {name} {axis}")
                 continue
 
+            # Extract HPA-Z value closest to 14:00 on the last pilot day
+            if axis == "HPA-Z" and name not in near_14h_values:
+                try:
+                    df_near = df.copy()
+                    df_near["dist"] = abs(df_near["Time"] - _target_14h)
+                    nearest = df_near.loc[df_near["dist"].idxmin()]
+                    near_14h_values[name] = {
+                        "hpa": round(float(nearest["Value"]), 3),
+                        "timestamp": nearest["Time"].strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                except Exception as e14:
+                    print(f"    ! 14:00 HPA extraction failed for {name}: {e14}")
+
             axis_tag = axis.replace("-", "").lower()  # hpax / hpay / hpaz
 
             # Remove stale charts from previous runs for this sensor+axis
             for old in graphs_dir.glob(f"{name.strip()}_{axis_tag}*_accel_highrate.png"):
                 old.unlink(missing_ok=True)
 
-            events = _segment_events_from_df(df)
-            if events:
+            # The GUI's RMS "Detect events" first -- shared module
+            # rms_event_detection, identical to the Bimonthly copy, which
+            # also owns every parameter -- then the old fallbacks. It returns
+            # [] when nothing clears its thresholds; the fallbacks always
+            # return something, so the log says which one ran.
+            rms_events = detect_events(df)
+            events = [] if rms_events else _segment_events_from_df(df)
+            if not rms_events:
+                print("    RMS detection: no event cleared the threshold; using fallback segmentation")
+            if rms_events:
+                rms_events = rms_events[:_MAX_EVENTS]
+                rms_events.sort(key=lambda w: w["Time"].iloc[0])
+                print(f"    RMS detection: {len(rms_events)} event(s)")
+                for i, win_df in enumerate(rms_events):
+                    out_path = str(
+                        graphs_dir / f"{name.strip()}_{axis_tag}_evt{i:03d}_accel_highrate.png"
+                    )
+                    result = _plot_highrate(win_df, did, name, out_path, axis=axis)
+                    if result:
+                        saved.append(result)
+            elif events:
                 # Sort by absolute peak, keep top _MAX_EVENTS, restore chronological order
                 events_ranked = sorted(
                     events,
@@ -394,4 +484,4 @@ def generate_accel_highrate_charts(
                     if result:
                         saved.append(result)
 
-    return saved
+    return saved, near_14h_values

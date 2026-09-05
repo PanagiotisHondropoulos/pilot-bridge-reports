@@ -17,8 +17,11 @@ Usage:
 """
 from __future__ import annotations
 
+from resensys_hosts import BRIDGES_API_URL
+
 import argparse
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Dict, Optional
@@ -30,15 +33,20 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.shared import qn
 from docxcompose.composer import Composer
 
+import cover_page
+
 # ---------------------------------------------------------------------------
 # Re-use all helpers from main.py
 # ---------------------------------------------------------------------------
 from main import (
+    ELLADA2_LOGO_PATH,
     _copy_styles_from_source,
     _iter_paragraphs,
     _replace_in_paragraph,
     _set_doc_font,
+    _strip_trailing_logo,
     add_page_break,
+    add_ellada2_logo,
     generate_bridge_docx,
     read_bridges_txt,
     safe_filename,
@@ -47,7 +55,7 @@ from bridge_info import fetch_bridge
 
 PLACEHOLDER_RE = re.compile(r"\{([A-Z0-9_]+)\}")
 
-REGION_API_URL = "https://lms4.globiled.com/Bridges_api/bridges_api_new.php"
+REGION_API_URL = BRIDGES_API_URL
 
 # ---------------------------------------------------------------------------
 # Logo mapping (from logos/logos.txt)
@@ -75,6 +83,8 @@ LOGO_FILENAME_MAP: Dict[str, str] = {
 }
 
 LOGOS_DIR = Path(__file__).parent / "logos"
+
+REGIONAL_REPORTS_DIR = Path("C:/Users/fgkenas/Globiled/Marina Bagourdi - Μεταβλητές/Περιφερειακές Πιλοτικές Αναφορές")
 
 
 def _get_logo_path(region_name_el: str | None) -> Optional[Path]:
@@ -164,7 +174,7 @@ def _insert_toc(doc: Document) -> None:
         # corrupting python-docx's internal body state, which breaks later append order.
         para.clear()
         para.style = doc.styles["Normal"]
-        print("  ✓ Removed {CONTENTS} placeholder (TOC skipped)")
+        print("  [OK] Removed {CONTENTS} placeholder (TOC skipped)")
         return
     print("  ! {CONTENTS} placeholder not found — skipping TOC")
 
@@ -196,12 +206,37 @@ def _replace_logos_in_doc(doc: Document, logo_path: Path) -> None:
                 logo.height = max_height
                 logo.width = int(logo.width * ratio)
             replaced += 1
-            print(f"  ✓ Replaced {{LOGO}} placeholder {replaced} with {logo_path.name}")
+            print(f"  [OK] Replaced {{LOGO}} placeholder {replaced} with {logo_path.name}")
         except Exception as exc:
             print(f"  ! Failed to insert logo image: {exc}")
 
     if replaced == 0:
         print(f"  ! No {{LOGO}} placeholder found in region template")
+
+
+def _replace_ellada2_logo_in_doc(doc: Document) -> None:
+    """Replace {ELLADA2_LOGO} placeholder with the Ellada 2.0 / NextGenerationEU logo."""
+    if not ELLADA2_LOGO_PATH.exists():
+        print(f"  ! Ellada 2.0 logo file not found: {ELLADA2_LOGO_PATH}")
+        return
+
+    replaced = 0
+    for para in _iter_paragraphs(doc):
+        full_text = "".join(r.text for r in para.runs)
+        if "{ELLADA2_LOGO}" not in full_text:
+            continue
+        for r in para.runs:
+            r.text = ""
+        try:
+            run = para.add_run()
+            run.add_picture(str(ELLADA2_LOGO_PATH), width=Cm(8.9))
+            replaced += 1
+            print(f"  [OK] Replaced {{ELLADA2_LOGO}} placeholder {replaced} with Ellada 2.0 logo")
+        except Exception as exc:
+            print(f"  ! Failed to insert Ellada 2.0 logo image: {exc}")
+
+    if replaced == 0:
+        print(f"  ! No {{ELLADA2_LOGO}} placeholder found in region template")
 
 
 B_SECTION_HEADING = "Β. Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα"
@@ -281,13 +316,17 @@ def _generate_bridge_docx(
     out_dir: Path,
     global_tags: dict,
     force: bool = False,
+    session = None,
+    csrftoken: str = "",
+    region_code: str = "",
 ) -> Optional[Path]:
     """Render and enrich a single bridge .docx via main.generate_bridge_docx.
 
     If the output file already exists and force=False, skip re-generation.
     Returns path or None on failure.
     """
-    bridge_path = out_dir / f"{code_name}.docx"
+    bridge_dir = out_dir
+    bridge_path = bridge_dir / f"{code_name}.docx"
     if bridge_path.exists() and not force:
         print(f"    [skip] {code_name}.docx already exists (use --force to regenerate)")
         return bridge_path
@@ -299,15 +338,122 @@ def _generate_bridge_docx(
     return generate_bridge_docx(
         code_name=code_name,
         template=bridge_template,
-        out_dir=out_dir,
+        out_dir=bridge_dir,
         extra_tags=extra_tags,
         bridge_number=idx,
+        session=session,
+        csrftoken=csrftoken,
+        region_code=region_code,
     )
 
 
 # ---------------------------------------------------------------------------
 # Main region report assembly
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Cover: the same title block as the TER and Bimonthly reports
+# ---------------------------------------------------------------------------
+COVER_KICKER = "ΤΕΧΝΙΚΗ ΕΚΘΕΣΗ ΠΙΛΟΤΙΚΗΣ ΛΕΙΤΟΥΡΓΙΑΣ"
+COVER_METADATA_PREFIXES = ("Περίοδος Αναφοράς:",)
+
+
+def _rebuild_cover_title_block(doc: Document) -> bool:
+    """Turn the region template's two floating text boxes («ΠΕΡΙΦΕΡΕΙΑ
+    {REGION}», «ΤΕΧΝΙΚΗ ΕΚΘΕΣΗ ΑΠΟΤΕΛΕΣΜΑΤΑ ΠΙΛΟΤΙΚΗΣ ΛΕΙΤΟΥΡΓΙΑΣ») into the
+    right-aligned body title block the TER and Bimonthly covers use: kicker,
+    region, period -- placed after the logo table, before the official table.
+
+    Runs BEFORE placeholder substitution (the new paragraphs carry {REGION}
+    and {DATE_RANGE}); cover_page.restyle_title_block() gives them their
+    hierarchy afterwards. Any other shape anchored to the same paragraph (the
+    template's tall decorative band) is left in place. Returns False, doing
+    nothing, if the template does not look like that.
+    """
+    body = doc.element.body
+    anchor = None
+    for el in body.iterchildren():
+        if el.tag == qn("w:p") and el.findall(".//" + qn("w:txbxContent")):
+            text = "".join(t.text or "" for t in el.iter(qn("w:t")))
+            if "ΠΕΡΙΦΕΡΕΙΑ" in text:
+                anchor = el
+                break
+    if anchor is None:
+        return False
+
+    # Drop the runs that carry a text box (mc:AlternateContent / w:pict whose
+    # content has text); shapes without text stay.
+    for run in list(anchor.iter(qn("w:r"))):
+        boxes = run.findall(".//" + qn("w:txbxContent"))
+        if boxes and any("".join(t.text or "" for t in b.iter(qn("w:t"))).strip() for b in boxes):
+            run.getparent().remove(run)
+
+    # The logo table is the first table; the block goes right after it.
+    logo_tbl = next((el for el in body.iterchildren() if el.tag == qn("w:tbl")), None)
+    if logo_tbl is None:
+        return False
+
+    from docx.oxml import OxmlElement
+    lines = [COVER_KICKER, "ΠΕΡΙΦΕΡΕΙΑ {REGION}", "Περίοδος Αναφοράς: {DATE_RANGE}"]
+    previous = logo_tbl
+    for line in lines:
+        p = OxmlElement("w:p")
+        pPr = OxmlElement("w:pPr")
+        jc = OxmlElement("w:jc")
+        jc.set(qn("w:val"), "right")
+        pPr.append(jc)
+        p.append(pPr)
+        r = OxmlElement("w:r")
+        t = OxmlElement("w:t")
+        t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        t.text = line
+        r.append(t)
+        p.append(r)
+        previous.addnext(p)
+        previous = p
+
+    # The official table's «ΠΕΡΙΟΔΟΣ ΑΝΑΦΟΡΑΣ:» cell is empty in this template
+    # (the TER and Bimonthly covers carry {DATE_RANGE} there); fill it so the
+    # same substitution pass completes it.
+    for tbl in body.iterchildren():
+        if tbl.tag != qn("w:tbl"):
+            continue
+        for tr in tbl.findall(qn("w:tr")):
+            cells = tr.findall(qn("w:tc"))
+            if len(cells) >= 2 and "".join(t.text or "" for t in cells[0].iter(qn("w:t"))).strip() == "ΠΕΡΙΟΔΟΣ ΑΝΑΦΟΡΑΣ:" \
+                    and not "".join(t.text or "" for t in cells[1].iter(qn("w:t"))).strip():
+                cell_p = cells[1].find(qn("w:p"))
+                if cell_p is not None:
+                    r = OxmlElement("w:r")
+                    t = OxmlElement("w:t")
+                    t.text = "{DATE_RANGE}"
+                    r.append(t)
+                    cell_p.append(r)
+    return True
+
+
+def _restyle_cover(doc: Document) -> None:
+    """Apply the shared cover hierarchy to the block built above. Runs last,
+    after every font pass. Only the paragraphs up to the official table are
+    considered, so a later «Περίοδος Αναφοράς» cannot be mistaken for it."""
+    body = doc.element.body
+    block = []
+    tables_seen = 0
+    for el in body.iterchildren():
+        if el.tag == qn("w:tbl"):
+            tables_seen += 1
+            if tables_seen == 2:
+                break
+            continue
+        if el.tag == qn("w:p") and tables_seen == 1:
+            block.append(el)
+    paragraphs = [cover_page.Paragraph(el, None) for el in block]
+    cover_page.normalise_run_fonts(doc)
+    if not cover_page.restyle_title_block(paragraphs, kicker_prefix="ΤΕΧΝΙΚΗ ΕΚΘΕΣΗ",
+                                          kicker_text=COVER_KICKER,
+                                          metadata_prefixes=COVER_METADATA_PREFIXES):
+        print("  ! cover title block not found; leaving the template's layout alone")
+
+
 def _enforce_report_formatting(doc: Document) -> None:
     for para in _iter_paragraphs(doc):
         text = "".join(run.text for run in para.runs).strip()
@@ -393,13 +539,13 @@ def generate_region_report(
     from datetime import datetime
     if min_start:
         try:
-            min_start = datetime.strptime(min_start, "%Y-%m-%d").strftime("%d/%m/%Y")
-        except ValueError:
+            min_start = datetime.strptime(min_start[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+        except (ValueError, IndexError):
             pass
     if max_finish:
         try:
-            max_finish = datetime.strptime(max_finish, "%Y-%m-%d").strftime("%d/%m/%Y")
-        except ValueError:
+            max_finish = datetime.strptime(max_finish[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+        except (ValueError, IndexError):
             pass
     date_range = f"{min_start} - {max_finish}" if min_start or max_finish else ""
     print(f"Date range: {date_range}")
@@ -429,8 +575,17 @@ def generate_region_report(
             else:
                 print(f"    ! Missing {p.name}, skipping")
     else:
+        # Shared Resensys session for all bridges in this region
+        session, csrftoken = None, ""
+        try:
+            from bridge_info import resensys_login
+            session, csrftoken = resensys_login()
+        except Exception as exc:
+            print(f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
+
         for idx, code_name in enumerate(code_names, start=1):
             print(f"\n  [{idx}/{len(code_names)}] Processing {code_name}...")
+            region_code = code_name.split("_")[0]
             bp = _generate_bridge_docx(
                 code_name=code_name,
                 idx=idx,
@@ -438,6 +593,9 @@ def generate_region_report(
                 out_dir=out_dir,
                 global_tags={},
                 force=force,
+                session=session,
+                csrftoken=csrftoken,
+                region_code=region_code,
             )
             if bp:
                 bridge_paths.append(bp)
@@ -447,6 +605,11 @@ def generate_region_report(
     # --- Step 5: open region template, replace placeholders ---
     print(f"\nOpening region template: {region_template}")
     region_doc = Document(str(region_template))
+    # The template's Greek was stored double-encoded (UTF-8 read as cp1253);
+    # repair it before anything matches on text. Then the cover's floating
+    # text boxes become the TER/Bimonthly title block.
+    cover_page.repair_double_encoded_greek(region_doc)
+    _rebuild_cover_title_block(region_doc)
     _set_doc_font(region_doc)
 
     # Replace text placeholders
@@ -465,6 +628,11 @@ def generate_region_report(
     # Replace logo images
     if logo_path:
         _replace_logos_in_doc(region_doc, logo_path)
+
+    # Replace Ellada 2.0 / NextGenerationEU logo
+    _replace_ellada2_logo_in_doc(region_doc)
+
+    _restyle_cover(region_doc)
 
     # --- Step 6: append bridge sections using docxcompose Composer ---
     # Add the 'B' heading once before the first bridge
@@ -485,6 +653,8 @@ def generate_region_report(
         _replace_bridge_heading_number(bridge_doc, seq, display_name or code_name)
         # Remove the B heading from the bridge doc; the region doc already has its own B heading
         _strip_b_heading_only(bridge_doc)
+        # Remove the per-bridge trailing Ellada 2.0 logo; the region report adds its own at the end
+        _strip_trailing_logo(bridge_doc)
         
         # Start each bridge on a new page (except the first, which is right after B heading)
         if seq > 1:
@@ -493,8 +663,15 @@ def generate_region_report(
     
     # Save the merged document
     _enforce_report_formatting(composer.doc)
+    add_ellada2_logo(composer.doc)
     composer.save(str(out_path))
     print(f"\nRegion report saved: {out_path}")
+    try:
+        REGIONAL_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(out_path), str(REGIONAL_REPORTS_DIR / out_path.name))
+        print(f"  Copied to: {REGIONAL_REPORTS_DIR / out_path.name}")
+    except Exception as e:
+        print(f"  ! Failed to copy to regional reports dir: {e}")
 
 
 # ---------------------------------------------------------------------------

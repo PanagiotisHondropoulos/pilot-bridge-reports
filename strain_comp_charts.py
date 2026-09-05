@@ -1,12 +1,16 @@
 """
-Strain raw-vs-temperature-compensated chart generator.
+[DEPRECATED] Strain raw-vs-temperature-compensated chart generator.
+
+This module is no longer used in the main pipeline.
+Its functionality has been integrated into sensor_data.py which
+fetches strain + temperature data in a single pass.
 
 Adapted from greece-reporting/get_report_stats.py (plot_raw_vs_comp).
-Uses the Resensys REST API (data_acquire) to fetch strain and temperature
-data for SG (strain) sensors, performs temperature compensation, and
-produces overlay charts (raw strain vs temp-compensated strain).
+Kept for reference or standalone use only.
 """
 from __future__ import annotations
+
+from resensys_hosts import API_ROOT
 
 import json
 import os
@@ -14,12 +18,19 @@ from pathlib import Path
 
 from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
 
+import api_bytes_tracker
+
+from temp_utils import detect_and_convert_celsius, response_value_field
+
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import urllib3
 import requests
 from dotenv import load_dotenv
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -27,7 +38,11 @@ from dotenv import load_dotenv
 secrets_dir = Path(__file__).parent / "secrets"
 load_dotenv(secrets_dir / ".env")
 API_KEY = os.getenv("API_KEY")
-RESENSYS_API_ROOT = "https://api.resensys.cloud/api/v3"
+RESENSYS_API_ROOT = API_ROOT
+
+# Shared session for HTTP keep-alive (connection pooling)
+_http_session = requests.Session()
+_http_session.verify = False
 
 
 # ---------------------------------------------------------------------------
@@ -120,8 +135,10 @@ def _pack_as_series(series_list, series_names=None):
 # ---------------------------------------------------------------------------
 
 def _fetch_with_retry(url: str, payload: str, headers: dict,
-                      max_attempts: int = 10, label: str = "") -> dict:
-    """POST with exponential backoff after failures."""
+                      max_attempts: int = 3, label: str = "") -> dict:
+    """POST with exponential backoff after transient failures.
+    Does NOT retry on client errors (4xx), HTTP 204, or empty responses.
+    """
     import time
     import random
     sleep_time = 1
@@ -131,29 +148,52 @@ def _fetch_with_retry(url: str, payload: str, headers: dict,
         for attempt in range(max_attempts):
             try:
                 wait_for_gap()
-                resp = requests.post(url, headers=headers, data=payload, timeout=120)
-                
-                # Log response details for debugging
+                resp = _http_session.post(url, headers=headers, data=payload, timeout=120, verify=False)
+                api_bytes_tracker.add_bytes(len(resp.content))
+
                 print(f"    ! {label} attempt {attempt + 1}/{max_attempts}: status={resp.status_code}, content_length={len(resp.content)}")
-                
+
+                if resp.status_code == 204:
+                    print(f"    ! {label}: HTTP 204 (no data) — skipping retries")
+                    return {"ok": False, "empty": True}
+
                 if resp.status_code in (502, 503, 504):
                     raise requests.HTTPError(f"{resp.status_code} Server Error", response=resp)
-                
-                # Log response text if it's not valid JSON
+
+                if resp.status_code >= 400 and resp.status_code < 500:
+                    raise requests.HTTPError(
+                        f"{resp.status_code} Client Error (not retryable)", response=resp
+                    )
+
                 try:
                     resp.raise_for_status()
-                    return resp.json()
+                    data = resp.json()
+                    if not data or data == []:
+                        print(f"    ! {label}: empty response — skipping retries")
+                        return {"ok": False, "empty": True}
+                    return data
                 except json.JSONDecodeError as json_exc:
                     print(f"    ! {label} JSON decode error: {json_exc}")
                     print(f"    ! {label} response text (first 500 chars): {resp.text[:500]}")
                     print(f"    ! {label} response headers: {dict(resp.headers)}")
                     raise json_exc
-                    
+
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code < 500:
+                    print(f"    ! {label} client error (not retryable): {exc}")
+                    return {"ok": False, "error": str(exc)}
+                last_exc = exc
+                print(f"    ! {label} attempt {attempt + 1}/{max_attempts} failed: {exc}")
+                if attempt < max_attempts - 1:
+                    jitter = random.uniform(0.5, 1.5)
+                    actual_sleep = sleep_time * jitter
+                    print(f"    ! {label} retrying in {actual_sleep:.1f} seconds...")
+                    time.sleep(actual_sleep)
+                    sleep_time *= 2
             except Exception as exc:
                 last_exc = exc
                 print(f"    ! {label} attempt {attempt + 1}/{max_attempts} failed: {exc}")
                 if attempt < max_attempts - 1:
-                    # Add jitter to avoid thundering herd
                     jitter = random.uniform(0.5, 1.5)
                     actual_sleep = sleep_time * jitter
                     print(f"    ! {label} retrying in {actual_sleep:.1f} seconds...")
@@ -197,15 +237,8 @@ def _fetch_temperature_data(sid: str, did: str, t_start: str, t_end: str) -> dic
 
 
 # ---------------------------------------------------------------------------
-# Temperature compensation (Single-Baseline CTE method)
+# Temperature compensation (GUI thermal_compensate, trimmed Theil-Sen)
 # ---------------------------------------------------------------------------
-
-def medfilt(x, k):
-    """Centered rolling-median filter (kernel length k; forced odd)."""
-    if k % 2 == 0:
-        k += 1
-    return pd.Series(x).rolling(window=k, center=True, min_periods=1).median().to_numpy()
-
 
 def pearson_corr(x, y):
     """Pearson correlation coefficient."""
@@ -214,76 +247,11 @@ def pearson_corr(x, y):
     return c[0, 1]
 
 
-def fit_and_compensate_baseline(temp, strain_raw, ts_sec, DEBUG=False):
-    """
-    Fit a single CTE baseline on quiet windows, subtract it from the
-    strain signal, and return the compensated strain.
+# fit_and_compensate_baseline (quiet-window polyfit) has been replaced by the
+# GUI's thermal_compensate -- see thermal_compensation.py, shared with the
+# Bimonthly reports -- so all three tools correct strain the same way.
+from thermal_compensation import thermal_compensate
 
-    The "baseline" = the polyfit line itself. It is, by construction,
-    the thermal component of the strain (apparent CTE * temperature).
-
-    Fit on quiet windows only: bottom 20% of a 2-hr rolling strain std
-    is treated as quasi-zero-load. This keeps daily traffic cycles that
-    happen to correlate with time-of-day from biasing the slope.
-
-    Parameters
-    ----------
-    temp : np.ndarray
-        Temperature signal [°C].
-    strain_raw : np.ndarray
-        Raw strain signal.
-    ts_sec : np.ndarray
-        Timestamps in seconds.
-    DEBUG : bool
-        If True, print validation stats.
-
-    Returns
-    -------
-    dict with keys: alpha, intercept, coeffs, baseline, eps_mech,
-    is_quiet, activity
-    """
-    fs = 1.0 / np.median(np.diff(ts_sec))  # sample rate [Hz]
-    
-    eps_total = medfilt(strain_raw, 5)
-    
-    win = round(2 * 3600 * fs)  # half-window length in samples (matches MATLAB [w w])
-    full_win = 2 * win + 1
-
-    activity = (
-        pd.Series(eps_total)
-        .rolling(window=full_win, center=True, min_periods=1)
-        .std()
-        .to_numpy()
-    )
-
-    quiet_thr = np.nanquantile(activity, 0.20)  # bottom 20% = quiet
-    is_quiet = activity < quiet_thr
-
-    coeffs = np.polyfit(temp[is_quiet], eps_total[is_quiet], 1)
-    alpha = coeffs[0]      # [ue/C] apparent CTE
-    intercept = coeffs[1]  # [ue]  at T = 0 C
-
-    print(f"  Quiet windows used  : {np.sum(is_quiet)} / {is_quiet.size} "
-          f"({100 * np.mean(is_quiet):.1f}%)")
-    print(f"  Fitted alpha (CTE)  : {alpha:.3f} ue/C")
-
-    baseline = alpha * temp + intercept   # the polyfit line
-    eps_mech = eps_total - baseline
-
-    if DEBUG:
-        print("\n--- Correlation with Temperature ---")
-        print(f"  Raw strain  : {pearson_corr(temp, eps_total):+.4f}")
-        print(f"  Residual    : {pearson_corr(temp, eps_mech):+.4f}")
-
-    return {
-        "alpha": alpha,
-        "intercept": intercept,
-        "coeffs": coeffs,
-        "baseline": baseline,
-        "eps_mech": eps_mech,
-        "is_quiet": is_quiet,
-        "activity": activity,
-    }
 
 def _temperature_compensate_strain(
     strain_resp,
@@ -294,6 +262,8 @@ def _temperature_compensate_strain(
     e0: float | None = None,
     t0: float | None = None,
     DEBUG=False,
+    sensor_name: str = "",
+    bridge_name: str = "",
 ):
     """
     Pair strain and temperature by timestamp, apply single-baseline CTE
@@ -322,6 +292,15 @@ def _temperature_compensate_strain(
     if s.empty or t.empty:
         return None, {"ok": False, "reason": "No valid numeric data after cleaning"}
 
+    t_renamed = t.rename(columns={"temp": "value"})
+    t_renamed, _ = detect_and_convert_celsius(
+        t_renamed,
+        sensor_name=sensor_name,
+        bridge_name=bridge_name,
+        value_field=response_value_field(temp_resp),
+    )
+    t["temp"] = t_renamed["value"]
+
     # Subtract initial strain offset (ε0) before fitting and compensation
     if e0 is not None:
         s["strain"] = s["strain"] - e0
@@ -337,13 +316,13 @@ def _temperature_compensate_strain(
     temp_vals = merged["temp"].to_numpy(float)
     ts_sec_vals = merged["ts_sec"].to_numpy(float)
 
-    # Apply single-baseline CTE compensation (quiet window method)
-    result = fit_and_compensate_baseline(temp_vals, strain_vals, ts_sec_vals, DEBUG=DEBUG)
-    
-    eps_mech = result["eps_mech"]
-    baseline = result["baseline"]
-    alpha = result["alpha"]
-    intercept = result["intercept"]
+    # Trimmed Theil-Sen thermal compensation, referenced to mean temperature
+    _t, eps_mech, alpha, intercept = thermal_compensate(ts_sec_vals, temp_vals, strain_vals)
+    print(f"  Fitted slope (Theil-Sen): {alpha:.3f} ue/C, intercept {intercept:.2f} ue")
+    if DEBUG:
+        print("\n--- Correlation with Temperature ---")
+        print(f"  Raw strain  : {pearson_corr(temp_vals, strain_vals):+.4f}")
+        print(f"  Residual    : {pearson_corr(temp_vals, eps_mech):+.4f}")
 
     ts_iso = pd.to_datetime(merged["ts_sec"], unit="s", utc=True).astype(str).to_list()
 
@@ -482,10 +461,13 @@ def generate_strain_comp_charts(
     graphs_dir: Path,
     pilot_start: str,
     pilot_end: str,
-) -> list[str]:
+) -> tuple[list[str], dict]:
     """
     For each SG (strain) sensor, fetch strain + temperature via API,
     temperature-compensate, and produce a raw-vs-comp chart.
+
+    Also extracts the measurement closest to 14:00 on the last pilot day
+    for use in the strain quality / temperature tables.
 
     Args:
         sensors: list of sensor dicts (must have 'type', 'device_id', 'site_id',
@@ -495,13 +477,15 @@ def generate_strain_comp_charts(
         pilot_end: end date string for API, e.g. "2025-08-06".
 
     Returns:
-        list of saved chart file paths.
+        tuple of (list of saved chart file paths, dict of 14:00 values per sensor).
+        The 14:00 values dict has the form {sensor_name: {"strain": float, "temperature": float, "timestamp": str}}.
     """
     if not API_KEY:
         print("  ! strain_comp_charts: API_KEY not set, skipping")
-        return []
+        return [], {}
 
     saved = []
+    near_14h_values: dict = {}
     strain_sensors = [
         s for s in sensors
         if "strain" in s.get("type", "").lower()
@@ -509,11 +493,17 @@ def generate_strain_comp_charts(
 
     if not strain_sensors:
         print("  ! strain_comp_charts: no SG (strain) sensors found")
-        return []
+        return [], {}
 
     # Format dates for API (expects "YYYY-MM-DD HH:MM:SS")
     t_start = f"{pilot_start} 00:00:00" if " " not in pilot_start else pilot_start
     t_end = f"{pilot_end} 23:59:59" if " " not in pilot_end else pilot_end
+
+    # Target datetime for 14:00 extraction: last pilot day at 14:00
+    from datetime import datetime as _dt, timedelta as _td
+    _pilot_end_dt = _dt.strptime(pilot_end.split(" ")[0] if " " in pilot_end else pilot_end, "%Y-%m-%d")
+    _target_14h = _pilot_end_dt.replace(hour=14, minute=0, second=0)
+    _target_14h_ts = _target_14h.timestamp()
 
     for sensor in strain_sensors:
         did = sensor.get("device_id", "")
@@ -554,12 +544,43 @@ def generate_strain_comp_charts(
         print(f"    e0={e0}")
 
         comp_resp, fit_info = _temperature_compensate_strain(
-            strain_resp, temp_resp, e0=e0
+            strain_resp, temp_resp, e0=e0,
+            sensor_name=name,
+            bridge_name=graphs_dir.name,
         )
         if comp_resp is None:
             print(f"    ! temp compensation failed: {fit_info}")
             continue
         print(f"    Temp compensation fit: {fit_info}")
+
+        # Extract values closest to 14:00 on the last pilot day
+        try:
+            s_list = _extract_xy(strain_resp, time_key="Time")
+            t_list_raw = _extract_xy(temp_resp, time_key="Time")
+            if s_list and t_list_raw:
+                s_df = pd.DataFrame(s_list[0], columns=["ts_sec", "strain"])
+                t_df = pd.DataFrame(t_list_raw[0], columns=["ts_sec", "temp"])
+                s_df["ts_sec"] = pd.to_numeric(s_df["ts_sec"], errors="coerce")
+                t_df["ts_sec"] = pd.to_numeric(t_df["ts_sec"], errors="coerce")
+                _last_day = _target_14h_ts - 86400
+                # Only consider points on the last pilot day
+                s_last = s_df[s_df["ts_sec"] >= _last_day]
+                t_last = t_df[t_df["ts_sec"] >= _last_day]
+                if not s_last.empty and not t_last.empty:
+                    s_last = s_last.copy()
+                    s_last["dist"] = (s_last["ts_sec"] - _target_14h_ts).abs()
+                    t_last = t_last.copy()
+                    t_last["dist"] = (t_last["ts_sec"] - _target_14h_ts).abs()
+                    s_nearest = s_last.loc[s_last["dist"].idxmin()]
+                    t_nearest = t_last.loc[t_last["dist"].idxmin()]
+                    _ts_dt = _dt.utcfromtimestamp(s_nearest["ts_sec"]).strftime("%Y-%m-%d %H:%M:%S") if s_nearest["ts_sec"] > 1e10 else _dt.utcfromtimestamp(s_nearest["ts_sec"]).strftime("%Y-%m-%d %H:%M:%S")
+                    near_14h_values[name] = {
+                        "strain": round(float(s_nearest["strain"]), 3),
+                        "temperature": round(float(t_nearest["temp"]), 3),
+                        "timestamp": _ts_dt,
+                    }
+        except Exception as e14:
+            print(f"    ! 14:00 extraction failed for {name}: {e14}")
 
         filename = f"{name.strip()}_strain_comp.png"
         print(f"    Target filename: {filename}")
@@ -571,7 +592,7 @@ def generate_strain_comp_charts(
         else:
             print(f"    ! Plot returned None")
 
-    return saved
+    return saved, near_14h_values
 
 
 # ---------------------------------------------------------------------------

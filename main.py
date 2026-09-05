@@ -13,12 +13,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+
+import cover_page
 import copy
 import io
 import json
 import re
+import shutil
 from pathlib import Path
-from typing import Dict, Iterable
+from typing import Any, Dict, Iterable
 
 import requests
 from docx import Document
@@ -35,32 +38,212 @@ from bridge_info import (
     build_tag_map,
     fetch_bridge,
     fetch_site_ids,
-    get_site_name,
     resensys_login,
 )
 
-from accel_fetcher import process_bridge_acceleration
-from deformation_report_section import DeformationReportSection
+from sensor_data import process_all_sensor_data
 from battery_checker import check_battery
 from signal_checker import check_signal
 from strain_checker import check_strain
 from hpa_checker import check_hpa
 from charge_checker import check_charge
 from wls_checker import check_wls
-from device_type_counter import count_device_types
-from strain_comp_charts import generate_strain_comp_charts
-from accel_highrate_charts import generate_accel_highrate_charts
 from wls_raw_charts import generate_wls_charts
 from data_consumption import get_site_data_consumption
+import api_bytes_tracker
 
 PLACEHOLDER_RE = re.compile(r"\{([A-Z0-9_]+)\}")
 
+PILOT_REPORTS_DIR = Path("C:/Users/fgkenas/Globiled/Marina Bagourdi - Μεταβλητές/Πιλοτικές Αναφορές")
+
+ELLADA2_LOGO_PATH = Path(__file__).parent / "ellada2" / "Greece 2.0_NextGeneration_gr 1.png"
+
+
+def add_ellada2_logo(doc, width=Cm(8.9)) -> None:
+    """Append the Ellada 2.0 / NextGenerationEU logo as a centered paragraph."""
+    if not ELLADA2_LOGO_PATH.exists():
+        print(f"  ! Ellada 2.0 logo file not found: {ELLADA2_LOGO_PATH}")
+        return
+    para = doc.add_paragraph()
+    para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    para.add_run().add_picture(str(ELLADA2_LOGO_PATH), width=width)
+
+
+def _strip_trailing_logo(source) -> None:
+    """Remove the trailing Ellada 2.0 logo paragraph (image only, no text) from a doc."""
+    body = source.element.body
+    for child in reversed(body):
+        tag = child.tag.split("}")[-1]
+        if tag != "p":
+            continue
+        texts = "".join(t.text or "" for t in child.iter(qn("w:t"))).strip()
+        npic = child.xml.count("<pic:pic")
+        if npic and not texts:
+            body.remove(child)
+        return
+
+
+def _format_date_el(date_str: str) -> str:
+    """Convert YYYY-MM-DD[ HH:MM:SS] to DD/MM/YYYY[ HH:MM:SS]."""
+    if not date_str:
+        return ""
+    try:
+        from datetime import datetime
+        if " " in date_str and len(date_str) >= 16:
+            dt = datetime.strptime(date_str[:19], "%Y-%m-%d %H:%M:%S")
+            return dt.strftime("%d/%m/%Y %H:%M:%S")
+        dt = datetime.strptime(date_str[:10], "%Y-%m-%d")
+        return dt.strftime("%d/%m/%Y")
+    except (ValueError, IndexError):
+        return date_str
+
+
+def _sanitize_xml(value: str) -> str:
+    """Remove NULL bytes and control characters that break XML parsing."""
+    if not value:
+        return ""
+    import unicodedata
+    return "".join(c for c in value if unicodedata.category(c)[0] != "C" or c in "\t\n\r")
+
+
+# ---------------------------------------------------------------------------
+# Cache for bridge data to avoid redundant API calls
+# ---------------------------------------------------------------------------
+import threading
+
+_cache_lock = threading.Lock()
+_bridge_data_cache: dict[str, dict] = {}
+
+
+# ---------------------------------------------------------------------------
+# Utility: parallelized checker batch execution
+# ---------------------------------------------------------------------------
+def _cached_fetch_bridge(code_name: str) -> dict:
+    """Fetch bridge data with thread-safe in-memory cache. Returns {} on failure."""
+    with _cache_lock:
+        if code_name in _bridge_data_cache:
+            return _bridge_data_cache[code_name]
+    try:
+        data = fetch_bridge(code_name)
+    except Exception as exc:
+        print(f"     ! fetch_bridge failed: {exc}")
+        data = {}
+    with _cache_lock:
+        _bridge_data_cache[code_name] = data
+    return data
+
+
+def _batch_check_sensors(sensors: list, check_fn, precomputed: dict | None = None) -> dict:
+    """Execute check_fn(device_id) in parallel for all sensors.
+
+    If precomputed is provided, use it instead of calling the check function.
+    Returns a dict mapping device_id -> check result dict.
+    """
+    if precomputed is not None:
+        return precomputed
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    results: dict = {}
+    valid_sensors = [(s.get("device_id", ""), s) for s in sensors if s.get("device_id")]
+    if not valid_sensors:
+        return results
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        futures = {ex.submit(check_fn, did): did for did, _ in valid_sensors}
+        for f in as_completed(futures):
+            did = futures[f]
+            try:
+                results[did] = f.result()
+            except Exception:
+                results[did] = {"ok": False, "error": "check failed"}
+    return results
+
+
+def _run_all_checkers(sensors: list) -> dict[str, dict]:
+    """Run battery, strain, hpa, charge, and wls checkers in parallel.
+
+    Returns dict keyed by checker name, each value is a {did: result} mapping.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    strain_sensors = [s for s in sensors if "strain" in (s.get("type") or "").lower()] if sensors else []
+    accel_only = [s for s in sensors if (s.get("type") or "").lower() in ("accelerometer", "accel", "vibration")] if sensors else []
+    gw_sensors = [s for s in sensors if (s.get("type") or "").lower() in ("gateway", "gateaway", "gw", "snmx")] if sensors else []
+    wl_sensors = [s for s in sensors if (s.get("type") or "").lower() == "waterlevel"] if sensors else []
+
+    results: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futures = {
+            ex.submit(_batch_check_sensors, sensors, check_battery): "battery",
+            ex.submit(_batch_check_sensors, strain_sensors, check_strain): "strain",
+            ex.submit(_batch_check_sensors, accel_only, check_hpa): "hpa",
+            ex.submit(_batch_check_sensors, gw_sensors, check_charge): "charge",
+            ex.submit(_batch_check_sensors, wl_sensors, check_wls): "wls",
+        }
+        for f in as_completed(futures):
+            key = futures[f]
+            try:
+                results[key] = f.result()
+            except Exception:
+                results[key] = {}
+    return results
+
 
 def _set_doc_font(doc, font_name: str = "Arial") -> None:
-    """Force the document default font so all new runs inherit it."""
+    """Force the report font everywhere a run can inherit one from.
+
+    Word resolves a run's font through three layers, and a *Theme attribute at
+    any layer overrides an explicit name beneath it -- so all three are fixed:
+
+    1. docDefaults. The templates' rPrDefault says hAnsiTheme=minorHAnsi, so a
+       run with no style and no direct font took the theme font (Aptos in the
+       bridge template, Calibri in the region one) rather than Arial.
+    2. Every style that still carries a *Theme font attribute -- not only
+       Normal and Heading 1-9. Title, Subtitle and the "Heading N Char"
+       character styles kept majorHAnsi, so Greek in a title, or in a run
+       tagged with a heading character style, rendered in the theme font; on a
+       machine without Aptos (older Office on the Windows box this pipeline
+       also runs on) Word then substitutes something else again.
+    3. Normal and Heading 1-9 get explicit names as before, plus the 12 pt
+       heading size and the Heading 5 emphasis.
+
+    hAnsi is the slot that governs Greek; all four slots are set anyway so
+    Latin, Greek, complex-script and East-Asian runs agree.
+    """
     from docx.oxml.ns import qn as _qn
     from docx.oxml import OxmlElement as _OxmlElement
 
+    theme_attrs = ("w:asciiTheme", "w:hAnsiTheme", "w:cstheme", "w:eastAsiaTheme")
+    name_attrs = ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia")
+
+    def force(rPr) -> None:
+        rFonts = rPr.find(_qn("w:rFonts"))
+        if rFonts is None:
+            rFonts = _OxmlElement("w:rFonts")
+            rPr.insert(0, rFonts)
+        for attr in name_attrs:
+            rFonts.set(_qn(attr), font_name)
+        for attr in theme_attrs:
+            if rFonts.get(_qn(attr)) is not None:
+                del rFonts.attrib[_qn(attr)]
+
+    styles_el = doc.styles.element
+
+    # 1. docDefaults
+    defaults = styles_el.find(_qn("w:docDefaults"))
+    rpr_default = defaults.find(_qn("w:rPrDefault")) if defaults is not None else None
+    if rpr_default is not None:
+        rPr = rpr_default.find(_qn("w:rPr"))
+        if rPr is None:
+            rPr = _OxmlElement("w:rPr")
+            rpr_default.append(rPr)
+        force(rPr)
+
+    # 2. any style still pointing at a theme font
+    for style_el in styles_el.findall(_qn("w:style")):
+        rPr = style_el.find(_qn("w:rPr"))
+        rFonts = rPr.find(_qn("w:rFonts")) if rPr is not None else None
+        if rFonts is not None and any(rFonts.get(_qn(a)) is not None for a in theme_attrs):
+            force(rPr)
+
+    # 3. the body and heading styles
     style_names = ["Normal"] + [f"Heading {i}" for i in range(1, 10)]
     for style_name in style_names:
         try:
@@ -68,31 +251,20 @@ def _set_doc_font(doc, font_name: str = "Arial") -> None:
         except KeyError:
             continue
         rPr = style.element.get_or_add_rPr()
-        rFonts = rPr.find(_qn("w:rFonts"))
-        if rFonts is None:
-            rFonts = _OxmlElement("w:rFonts")
-            rPr.insert(0, rFonts)
-        # Set direct font names
-        for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
-            rFonts.set(_qn(attr), font_name)
-        # Remove theme font attributes that override direct names (e.g. Aptos via majorHAnsi)
-        for theme_attr in ("w:asciiTheme", "w:hAnsiTheme", "w:cstheme", "w:eastAsiaTheme"):
-            qn_attr = _qn(theme_attr)
-            if rFonts.get(qn_attr) is not None:
-                del rFonts.attrib[qn_attr]
+        force(rPr)
         # Force 12pt on heading styles so they match body text
         if style_name.startswith("Heading"):
-            sz_val = "24"  # 24 half-points = 12pt
             for sz_tag in ("w:sz", "w:szCs"):
                 el = rPr.find(_qn(sz_tag))
                 if el is None:
                     el = _OxmlElement(sz_tag)
                     rPr.append(el)
-                el.set(_qn("w:val"), sz_val)
+                el.set(_qn("w:val"), "24")  # 24 half-points = 12pt
         if style_name == "Heading 5":
             style.font.bold = True
             style.font.color.rgb = RGBColor(0, 0, 0)
             style.paragraph_format.space_before = Pt(12)
+
 
 
 def shorten_sensor_name(name: str) -> str:
@@ -120,87 +292,7 @@ class Counter:
         return self.figure_num
 
 
-def process_bridge_deformation(code_name: str, session, csrftoken, graphs_dir: Path) -> tuple[str, str, list]:
-    """Fetch strain/temperature data and generate charts + stats CSV for a bridge.
-    Returns (pilot_date_start, pilot_date_finish, sensors_list) from bridge API.
-    """
-    date_start, date_finish = "", ""
 
-    # Try to run original DeformationReportSection for strain/temperature charts + stats CSV
-    try:
-        report = DeformationReportSection.__new__(DeformationReportSection)
-        report.bridge_name = code_name
-        report.output_dir = graphs_dir
-        report.output_dir.mkdir(parents=True, exist_ok=True)
-        report.api_url = f"https://lms4.globiled.com/Bridges_api/bridges_api_new.php?code_name={code_name}"
-        report.resensys_url = "https://resensys.net:8443/ajax/plot_if_active/"
-        report.username = "Vassilis"
-        report.session = session
-        report.csrf_token = csrftoken
-        report.date_config = {"Pilot_Date_Start": "2025-06-06", "Pilot_Date_Finish": "2025-08-06"}
-        report.stats_data = []
-        report.acceleration_stats_data = []
-        sensors = report.fetch_sensor_info()
-        if sensors:
-            report.sensor_data = sensors
-            report.process_sensor_data()
-            report.save_stats_csv()
-            report.save_temperature_stats_to_csv()
-            report.process_acceleration_data()
-            report.save_acceleration_stats_csv()
-            date_start = sensors[0].get("pilot_date_start", "") or ""
-            date_finish = sensors[0].get("pilot_date_finish", "") or ""
-            print(f"     DeformationReportSection: generated strain/temp/accel charts + stats")
-        else:
-            print(f"     ! DeformationReportSection: no sensors found")
-    except Exception as e:
-        print(f"     ! DeformationReportSection failed: {e}")
-
-    # Always fetch sensors from bridge API for strain comp charts (and fallback pilot dates)
-    bridge_data = fetch_bridge(code_name)
-    print(f"     Bridge API response keys: {list(bridge_data.keys()) if bridge_data else 'None'}")
-    bridge_sensors = []
-    for region in bridge_data.get("regions", []):
-        print(f"     Region: {region.get('name', 'unknown')}, bridges: {len(region.get('bridges', []))}")
-        for bridge in region.get("bridges", []):
-            print(f"       Bridge: {bridge.get('name', 'unknown')}, sites: {len(bridge.get('sites', []))}")
-            for site in bridge.get("sites", []):
-                print(f"         Site: {site.get('site_id', 'unknown')}, sensors: {len(site.get('sensors', []))}")
-                for sensor in site.get("sensors", []):
-                    sensor["site_id"] = site.get("site_id")
-                    bridge_sensors.append(sensor)
-
-    # Extract pilot dates from bridge API sensors
-    pilot_start = ""
-    pilot_finish = ""
-    if bridge_sensors:
-        # Debug: show available keys in first sensor
-        print(f"     DEBUG: first sensor keys: {list(bridge_sensors[0].keys())}")
-        print(f"     DEBUG: first sensor Pilot_Date_Start: '{bridge_sensors[0].get('Pilot_Date_Start', '')}'")
-        print(f"     DEBUG: first sensor Pilot_Date_Finish: '{bridge_sensors[0].get('Pilot_Date_Finish', '')}'")
-        pilot_start = bridge_sensors[0].get("Pilot_Date_Start", "") or ""
-        pilot_finish = bridge_sensors[0].get("Pilot_Date_Finish", "") or ""
-        if not pilot_start:
-            for s in bridge_sensors:
-                pilot_start = s.get("Pilot_Date_Start", "") or ""
-                if pilot_start:
-                    break
-        if not pilot_finish:
-            for s in bridge_sensors:
-                pilot_finish = s.get("Pilot_Date_Finish", "") or ""
-                if pilot_finish:
-                    break
-
-    # Fallback to hardcoded dates if API returns None/empty
-    if not pilot_start:
-        pilot_start = "2025-06-06"
-        print(f"     ! Using fallback pilot_start: {pilot_start}")
-    if not pilot_finish:
-        pilot_finish = "2025-08-06"
-        print(f"     ! Using fallback pilot_finish: {pilot_finish}")
-
-    print(f"     Pilot dates: {pilot_start} -> {pilot_finish}")
-    return pilot_start or date_start, pilot_finish or date_finish, bridge_sensors
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +386,7 @@ IMAGE_PLACEHOLDER_RE = re.compile(r"\{BRIDGE_INFO_IMAGE\}")
 def _download_image(url: str, timeout: int = 30) -> io.BytesIO | None:
     """Download image from URL, return BytesIO or None on failure."""
     try:
-        resp = requests.get(url, timeout=timeout)
+        resp = requests.get(url, timeout=timeout, verify=False)
         resp.raise_for_status()
         buf = io.BytesIO(resp.content)
         buf.seek(0)
@@ -324,7 +416,11 @@ def _replace_image_placeholders(doc, tags: Dict[str, str]) -> None:
         if image_buf:
             image_buf.seek(0)
             run = paragraph.runs[0] if paragraph.runs else paragraph.add_run()
-            run.add_picture(image_buf, width=Cm(15))
+            try:
+                run.add_picture(image_buf, width=Cm(15))
+            except Exception as exc:
+                print(f"     ! failed to add image: {exc}")
+                run.text = "[Η εικόνα δεν είναι διαθέσιμη]"
 
 
 def _add_hyperlink(paragraph, url: str, text: str) -> None:
@@ -372,14 +468,12 @@ def _set_col_width(cell, width_cm: float) -> None:
 
 
 def add_strain_appendix_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     graphs_dir: Path,
     stats_csv: Path | None = None,
     counter: Counter | None = None,
 ) -> None:
     """Append Appendix section with remaining strain charts (not in top 25%)."""
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     # Add page break before appendix
     p = doc.add_paragraph()
@@ -437,7 +531,6 @@ def add_strain_appendix_section_to_docx(
             # Add empty line between plots
             p_space = doc.add_paragraph()
             p_space.paragraph_format.space_after = Pt(12)
-            ins(p_space)
 
             temp_chart = graphs_dir / f"{sensor_name}_temperature.png"
             if temp_chart.exists():
@@ -456,8 +549,7 @@ def add_strain_appendix_section_to_docx(
                 run.font.name = "Arial"
                 figure_num += 1
 
-    doc.save(str(docx_path))
-    print(f"  ✓ Added strain appendix section to {docx_path}")
+    print(f"  [OK] Added strain appendix section")
 
 
 def _fix_sensor_name_column(table, col_width_cm: float = 4.5, name_font_pt: int = 9) -> None:
@@ -533,11 +625,16 @@ def _replace_google_maps_link(doc, tags: Dict[str, str]) -> None:
 
 
 def render_docx(template_path: Path, tags: Dict[str, str], out_path: Path) -> None:
+    sanitized = {k: _sanitize_xml(v) for k, v in tags.items()}
     doc = Document(str(template_path))
-    _replace_image_placeholders(doc, tags)
-    _replace_google_maps_link(doc, tags)
+    # Template Greek was stored double-encoded (UTF-8 read as cp1253); repair
+    # it before any text matching -- 'Πίνακας 1' and 'Εικόνα 1' used to come out
+    # as 'Ξ\xa0Ξ―Ξ½Ξ±ΞΊΞ±Ο‚ 1' in the delivered reports.
+    cover_page.repair_double_encoded_greek(doc)
+    _replace_image_placeholders(doc, sanitized)
+    _replace_google_maps_link(doc, sanitized)
     for paragraph in _iter_paragraphs(doc):
-        _replace_in_paragraph(paragraph, tags)
+        _replace_in_paragraph(paragraph, sanitized)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_path))
 
@@ -568,19 +665,37 @@ def generate_bridge_docx(
     out_dir: Path,
     extra_tags: dict | None = None,
     bridge_number: int = 1,
+    data: dict | None = None,
+    session = None,
+    csrftoken: str = "",
+    region_code: str = "",
+    date_range: tuple[str, str] | None = None,
 ) -> Path | None:
     """Generate a single per-bridge .docx report.
 
     Fetches data, renders template, appends all sections.
+    If data is provided, skip fetch_bridge() and use the pre-fetched data.
+    If session/csrftoken are provided, reuse them for WLS charts (avoids re-login).
+    If region_code is provided, save to out_dir/region_code/code_name.docx.
     Returns the output path, or None on failure.
+
+    date_range, as ('YYYY-MM-DD', 'YYYY-MM-DD'), is the period to report on:
+    it overrides the Pilot_Date_Start/Finish the bridge API carries per
+    sensor, and governs every section that fetches measurements. That is
+    what lets a caller (the Smart Bridges GUI) choose the window instead of
+    always getting the pilot campaign. Leave it None for the original
+    behaviour -- the pilot dates, exactly as before.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     counter = Counter()
 
-    try:
-        data = fetch_bridge(code_name)
-    except Exception as exc:
-        print(f"     ! fetch failed: {exc}")
+    # Reset per-bridge API bytes tracker to avoid cumulative counts across bridges
+    api_bytes_tracker.reset()
+
+    if data is None:
+        data = _cached_fetch_bridge(code_name)
+    if not data:
+        print(f"     ! fetch failed for {code_name}")
         return None
 
     tags = build_tag_map(data)
@@ -591,7 +706,7 @@ def generate_bridge_docx(
     try:
         render_docx(template, tags, out_path)
     except Exception as exc:
-        print(f"     ! render failed: {exc}")
+        print(f"     ! render failed ({type(exc).__name__}): {exc}")
         return None
     print(f"     saved {out_path}")
 
@@ -599,44 +714,70 @@ def generate_bridge_docx(
     graphs_dir = Path("graphs") / safe_name
     graphs_dir.mkdir(parents=True, exist_ok=True)
 
-    session, csrftoken = None, ""
-    accel_sensors: list = []
-    try:
-        session, csrftoken = resensys_login()
-        bridge_data = fetch_bridge(code_name)
-        for region in bridge_data.get("regions", []):
-            for bridge in region.get("bridges", []):
-                for site in bridge.get("sites", []):
-                    for sensor in site.get("sensors", []):
-                        sensor["site_id"] = site.get("site_id")
-                        accel_sensors.append(sensor)
-        process_bridge_acceleration(code_name, accel_sensors, session, csrftoken, graphs_dir)
-    except Exception as e:
-        print(f"     ! acceleration fetching failed: {e}")
+    all_sensors: list = []
+    for region in data.get("regions", []):
+        for bridge in region.get("bridges", []):
+            for site in bridge.get("sites", []):
+                for sensor in site.get("sensors", []):
+                    sensor["site_id"] = site.get("site_id")
+                    all_sensors.append(sensor)
 
-    pilot_start, pilot_finish, deformation_sensors = "", "", []
+    print(f"     Found {len(all_sensors)} sensors")
+
+    # Fast-skip: bridge has no sensors → save early, no heavy processing
+    if not all_sensors:
+        print(f"     ! No sensors found for {code_name}, skipping data processing")
+        doc = Document(str(out_path))
+        _set_doc_font(doc)
+        p = doc.add_paragraph("Η γέφυρα δεν διαθέτει αισθητήρες. Δεν υπάρχουν διαθέσιμα δεδομένα.")
+        add_ellada2_logo(doc)
+        doc.save(str(out_path))
+        try:
+            dest = PILOT_REPORTS_DIR / region_code if region_code else PILOT_REPORTS_DIR
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(out_path), str(dest / out_path.name))
+        except Exception as e:
+            print(f"     ! Failed to copy to pilot reports dir: {e}")
+        return out_path
+
+    # Unified sensor data fetching via REST API (single pass, no duplicates)
+    sensor_result: dict = {}
     try:
-        pilot_start, pilot_finish, deformation_sensors = process_bridge_deformation(
-            code_name, session, csrftoken, graphs_dir
-        )
+        if date_range and date_range[0] and date_range[1]:
+            sensor_result = process_all_sensor_data(
+                all_sensors, graphs_dir, date_range[0], date_range[1])
+        else:
+            sensor_result = process_all_sensor_data(all_sensors, graphs_dir)
     except Exception as exc:
-        print(f"     ! deformation data fetch failed: {exc}")
+        print(f"     ! sensor data processing failed: {exc}")
 
-    if pilot_start and pilot_finish and deformation_sensors:
-        try:
-            generate_strain_comp_charts(deformation_sensors, graphs_dir, pilot_start, pilot_finish)
-        except Exception as exc:
-            print(f"     ! strain comp charts failed: {exc}")
+    pilot_start = sensor_result.get("pilot_start", "")
+    pilot_finish = sensor_result.get("pilot_finish", "")
+    # An explicit window wins outright, and is applied even when the fetch
+    # above failed -- otherwise one failing sensor family would silently
+    # drop the whole report back to "no dates" and skip every later section.
+    if date_range and date_range[0] and date_range[1]:
+        pilot_start, pilot_finish = date_range
+        print(f"     Requested dates: {pilot_start} -> {pilot_finish} (overriding pilot dates)")
+    # Fallback: extract from sensor metadata if process_all_sensor_data failed
+    if not pilot_finish:
+        for s in all_sensors:
+            pf = s.get("Pilot_Date_Finish", "") or ""
+            if pf and not pilot_finish:
+                pilot_finish = pf
+            ps = s.get("Pilot_Date_Start", "") or ""
+            if ps and not pilot_start:
+                pilot_start = ps
+            if pilot_start and pilot_finish:
+                break
+    strain_14h_values = sensor_result.get("strain_14h", {})
+    hpa_14h_values = sensor_result.get("hpa_14h", {})
 
-    if pilot_start and pilot_finish and accel_sensors:
+    # WLS raw charts (reuse session if provided, otherwise login)
+    if all_sensors:
         try:
-            generate_accel_highrate_charts(accel_sensors, graphs_dir, pilot_start, pilot_finish)
-        except Exception as exc:
-            print(f"     ! accel highrate charts failed: {exc}")
-
-    if accel_sensors and session:
-        try:
-            generate_wls_charts(accel_sensors, graphs_dir, session, csrftoken)
+            wls_session, wls_csrftoken = (session, csrftoken) if session else resensys_login()
+            generate_wls_charts(all_sensors, graphs_dir, wls_session, wls_csrftoken)
         except Exception as exc:
             print(f"     ! WLS raw charts failed: {exc}")
 
@@ -650,13 +791,19 @@ def generate_bridge_docx(
     print(f"     accel_stats_csv: {accel_stats_csv} (exists={accel_stats_csv.exists()})")
     print(f"     temp_stats_csv: {temp_stats_csv} (exists={temp_stats_csv.exists()})")
 
+    doc = Document(str(out_path))
+    _set_doc_font(doc)
+
+    # Pre-fetch all checker results in parallel (avoids sequential API calls)
+    checker_results = _run_all_checkers(all_sensors) if all_sensors else {}
+
     for fn, kwargs in [
-        (add_deformation_section_to_docx, dict(docx_path=out_path, graphs_dir=graphs_dir, stats_csv=stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number)),
-        (add_temperature_section_to_docx, dict(docx_path=out_path, graphs_dir=graphs_dir, counter=counter, stats_csv=stats_csv, temp_stats_csv=temp_stats_csv, bridge_number=bridge_number)),
-        (add_acceleration_section_to_docx, dict(docx_path=out_path, graphs_dir=graphs_dir, accel_stats_csv=accel_stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number)),
-        (add_wls_raw_section_to_docx, dict(docx_path=out_path, graphs_dir=graphs_dir, sensors=accel_sensors, counter=counter, bridge_number=bridge_number)),
-        (add_processed_data_section_to_docx, dict(docx_path=out_path, graphs_dir=graphs_dir, counter=counter, bridge_number=bridge_number)),
-        (add_influence_lines_section_to_docx, dict(docx_path=out_path, code_name=code_name, data=data, counter=counter, bridge_number=bridge_number)),
+        (add_deformation_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, stats_csv=stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number)),
+        (add_temperature_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, counter=counter, stats_csv=stats_csv, temp_stats_csv=temp_stats_csv, bridge_number=bridge_number)),
+        (add_acceleration_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, accel_stats_csv=accel_stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number)),
+        (add_wls_raw_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, sensors=all_sensors, counter=counter, bridge_number=bridge_number)),
+        (add_processed_data_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, counter=counter, bridge_number=bridge_number)),
+        (add_influence_lines_section_to_docx, dict(doc=doc, code_name=code_name, data=data, counter=counter, bridge_number=bridge_number)),
     ]:
         try:
             fn(**kwargs)
@@ -666,38 +813,53 @@ def generate_bridge_docx(
     bridge_display_name = tags.get("BRIDGE_INFO_NAME", code_name)
 
     data_usage_mb = ""
-    if pilot_start and pilot_finish and accel_sensors:
+    if pilot_start and pilot_finish and all_sensors:
         try:
-            unique_site_ids = list(set(s.get("site_id") for s in accel_sensors if s.get("site_id")))
+            unique_site_ids = list(set(s.get("site_id") for s in all_sensors if s.get("site_id")))
             if unique_site_ids:
                 total_mb = get_site_data_consumption(pilot_start, pilot_finish, unique_site_ids)
-                data_usage_mb = f"{total_mb:.4f}"
-                print(f"     Data consumption: {data_usage_mb} MB for sites {unique_site_ids}")
+                if total_mb is not None:
+                    data_usage_mb = f"{total_mb:.4f}"
+                    print(f"     Data consumption (MySQL): {data_usage_mb} MB for sites {unique_site_ids}")
         except Exception as e:
-            print(f"     ! data consumption calculation failed: {e}")
+            print(f"     ! MySQL data consumption failed: {e}")
+        if not data_usage_mb:
+            api_mb = api_bytes_tracker.get_total_mb()
+            if api_mb > 0:
+                data_usage_mb = f"{api_mb:.1f} (est.)"
+                print(f"     Data consumption (API estimate): {data_usage_mb} MB")
 
     for fn, kwargs in [
-        (add_data_devices_section_to_docx, dict(docx_path=out_path, bridge_name=bridge_display_name, data_usage_mb=data_usage_mb, chart_start=pilot_start, chart_end=pilot_finish, sensors=accel_sensors, counter=counter, bridge_number=bridge_number)),
-        (add_battery_section_to_docx, dict(docx_path=out_path, sensors=accel_sensors, counter=counter, bridge_number=bridge_number)),
-        (add_signal_section_to_docx, dict(docx_path=out_path, sensors=accel_sensors, counter=counter, bridge_number=bridge_number)),
-        (add_strain_section_to_docx, dict(docx_path=out_path, sensors=accel_sensors, counter=counter, bridge_number=bridge_number)),
-        (add_hpa_section_to_docx, dict(docx_path=out_path, sensors=accel_sensors, counter=counter, bridge_number=bridge_number)),
-        (add_charge_section_to_docx, dict(docx_path=out_path, sensors=accel_sensors, counter=counter, bridge_number=bridge_number)),
-        (add_wls_section_to_docx, dict(docx_path=out_path, sensors=accel_sensors, counter=counter, bridge_number=bridge_number)),
+        (add_data_devices_section_to_docx, dict(doc=doc, bridge_name=bridge_display_name, data_usage_mb=data_usage_mb, chart_start=pilot_start, chart_end=pilot_finish, sensors=all_sensors, counter=counter, bridge_number=bridge_number)),
+        (add_battery_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, precomputed=checker_results.get("battery"), pilot_finish=pilot_finish)),
+        # RSSI disabled — server-side bug in /rssi_status endpoint (2025-07-30)
+        # (add_signal_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, pilot_finish=pilot_finish)),
+        (add_strain_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, strain_14h=strain_14h_values, precomputed=checker_results.get("strain"), pilot_finish=pilot_finish)),
+        (add_hpa_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, hpa_14h=hpa_14h_values, precomputed=checker_results.get("hpa"), pilot_finish=pilot_finish)),
+        (add_charge_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, precomputed=checker_results.get("charge"), pilot_finish=pilot_finish)),
+        (add_wls_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, precomputed=checker_results.get("wls"), pilot_finish=pilot_finish)),
     ]:
         try:
             fn(**kwargs)
         except Exception as exc:
             print(f"     ! {fn.__name__} failed: {exc}")
 
+    add_ellada2_logo(doc)
+    doc.save(str(out_path))
+    try:
+        dest = PILOT_REPORTS_DIR / region_code if region_code else PILOT_REPORTS_DIR
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(out_path), str(dest / out_path.name))
+    except Exception as e:
+        print(f"     ! Failed to copy to pilot reports dir: {e}")
     return out_path
 
 
 def process(excel: Path, template: Path, out_dir: Path, column: str | int,
             sheet: str | None, skip_header: bool, dump_tags: bool,
             api_code_name: str | None = None) -> None:
+    """Read code_names from Excel or API and generate bridge reports."""
     if api_code_name:
-        # Derive site_ids from the API response's 'sites' array, use them as code_names
         print(f"Fetching site list from API for '{api_code_name}'...")
         try:
             site_ids = fetch_site_ids(api_code_name)
@@ -706,6 +868,13 @@ def process(excel: Path, template: Path, out_dir: Path, column: str | int,
             return
         code_names = site_ids
         print(f"Found {len(code_names)} sites from API.")
+        # Pre-login for site name lookups (needed when using --api-code-name)
+        session, csrftoken = None, ""
+        try:
+            from bridge_info import get_site_name
+            session, csrftoken = resensys_login()
+        except Exception as exc:
+            print(f"! resensys_login failed (site names may be unavailable): {exc}")
     else:
         code_names = read_code_names(excel, column=column, sheet=sheet,
                                      skip_header=skip_header)
@@ -714,191 +883,35 @@ def process(excel: Path, template: Path, out_dir: Path, column: str | int,
             return
 
     print(f"Found {len(code_names)} bridges.")
-    session, csrftoken = resensys_login() if api_code_name else (None, None)
-    for code_name in code_names:
+    for idx, code_name in enumerate(code_names, start=1):
         print(f"  -> {code_name}")
-        # Initialize counter for sequential numbering
-        counter = Counter()
-        try:
-            if api_code_name:
-                data = get_site_name(session, csrftoken, code_name)
-                print(f"     site name: {data}")
-            else:
-                data = fetch_bridge(code_name)
-        except Exception as exc:
-            print(f"     ! fetch failed: {exc}")
-            continue
-
-        tags = build_tag_map(data)
-
+        bridge_data = None
         if dump_tags:
-            debug_path = out_dir / f"{safe_filename(code_name)}.tags.json"
-            debug_path.parent.mkdir(parents=True, exist_ok=True)
-            debug_path.write_text(
-                json.dumps(tags, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-
-        out_path = out_dir / f"{code_name}.docx"
-        try:
-            render_docx(template, tags, out_path)
-        except Exception as exc:
-            print(f"     ! render failed: {exc}")
-            continue
-        print(f"     saved {out_path}")
-
-        safe_name = safe_filename(code_name)
-        graphs_dir = Path("graphs") / safe_name
-        graphs_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Fetch acceleration data from Resensys
-        accel_sensors = []
-        try:
-            session, csrftoken = resensys_login()
-            bridge_data = fetch_bridge(code_name)
-            # Navigate regions->bridges->sites->sensors structure
-            for region in bridge_data.get("regions", []):
-                for bridge in region.get("bridges", []):
-                    for site in bridge.get("sites", []):
-                        for sensor in site.get("sensors", []):
-                            sensor["site_id"] = site.get("site_id")
-                            accel_sensors.append(sensor)
-            process_bridge_acceleration(code_name, accel_sensors, session, csrftoken, graphs_dir)
-        except Exception as e:
-            print(f"     ! acceleration fetching failed: {e}")
-
-        pilot_start, pilot_finish, deformation_sensors = "", "", []
-        try:
-            pilot_start, pilot_finish, deformation_sensors = process_bridge_deformation(code_name, session, csrftoken, graphs_dir)
-        except Exception as exc:
-            print(f"     ! deformation data fetch failed: {exc}")
-
-        # Strain raw-vs-temp-compensated charts (SG sensors only)
-        if pilot_start and pilot_finish and deformation_sensors:
             try:
-                generate_strain_comp_charts(deformation_sensors, graphs_dir, pilot_start, pilot_finish)
+                bridge_data = _cached_fetch_bridge(code_name)
+                tags = build_tag_map(bridge_data)
+                debug_path = out_dir / f"{safe_filename(code_name)}.tags.json"
+                debug_path.parent.mkdir(parents=True, exist_ok=True)
+                debug_path.write_text(
+                    json.dumps(tags, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
             except Exception as exc:
-                print(f"     ! strain comp charts failed: {exc}")
-
-        # High-rate acceleration charts (AC sensors, section 1.2.2)
-        if pilot_start and pilot_finish and accel_sensors:
-            try:
-                generate_accel_highrate_charts(accel_sensors, graphs_dir, pilot_start, pilot_finish)
-            except Exception as exc:
-                print(f"     ! accel highrate charts failed: {exc}")
-
-        # WLS raw charts (waterlevel sensors, section 1.1.4)
-        if accel_sensors and session:
-            try:
-                generate_wls_charts(accel_sensors, graphs_dir, session, csrftoken)
-            except Exception as exc:
-                print(f"     ! WLS raw charts failed: {exc}")
-
-        # Use glob to find CSVs regardless of naming convention
-        strain_csvs = sorted(graphs_dir.glob("*_strain_stats.csv"))
-        accel_csvs = sorted(graphs_dir.glob("*_acceleration_stats.csv"))
-        temp_csvs = sorted(graphs_dir.glob("*_temperature_stats.csv"))
-        stats_csv = strain_csvs[0] if strain_csvs else graphs_dir / f"{safe_name}_strain_stats.csv"
-        accel_stats_csv = accel_csvs[0] if accel_csvs else graphs_dir / f"{safe_name}_acceleration_stats.csv"
-        temp_stats_csv = temp_csvs[0] if temp_csvs else graphs_dir / f"{safe_name}_temperature_stats.csv"
-        print(f"     stats_csv: {stats_csv} (exists={stats_csv.exists()})")
-        print(f"     accel_stats_csv: {accel_stats_csv} (exists={accel_stats_csv.exists()})")
-        print(f"     temp_stats_csv: {temp_stats_csv} (exists={temp_stats_csv.exists()})")
+                print(f"     ! dump_tags failed: {exc}")
         try:
-            add_deformation_section_to_docx(out_path, graphs_dir, stats_csv, code_name, counter)
-        except Exception as exc:
-            print(f"     ! deformation section failed: {exc}")
-
-        try:
-            add_temperature_section_to_docx(out_path, graphs_dir, counter, stats_csv, temp_stats_csv)
-        except Exception as exc:
-            print(f"     ! temperature section failed: {exc}")
-
-        try:
-            add_acceleration_section_to_docx(out_path, graphs_dir, accel_stats_csv, code_name, counter)
-        except Exception as exc:
-            print(f"     ! acceleration section failed: {exc}")
-
-        try:
-            add_wls_raw_section_to_docx(out_path, graphs_dir, sensors=accel_sensors, counter=counter)
-        except Exception as exc:
-            print(f"     ! WLS raw section failed: {exc}")
-
-        try:
-            add_processed_data_section_to_docx(out_path, graphs_dir, counter)
-        except Exception as exc:
-            print(f"     ! processed data section failed: {exc}")
-
-        try:
-            add_influence_lines_section_to_docx(out_path, code_name=code_name, data=data, counter=counter)
-        except Exception as exc:
-            print(f"     ! influence lines section failed: {exc}")
-
-        bridge_display_name = tags.get("BRIDGE_INFO_NAME", code_name)
-
-        # Calculate data consumption from MySQL for unique site_ids
-        data_usage_mb = ""
-        if pilot_start and pilot_finish and accel_sensors:
-            try:
-                unique_site_ids = list(set(s.get("site_id") for s in accel_sensors if s.get("site_id")))
-                if unique_site_ids:
-                    total_mb = get_site_data_consumption(pilot_start, pilot_finish, unique_site_ids)
-                    data_usage_mb = f"{total_mb:.4f}"
-                    print(f"     Data consumption: {data_usage_mb} MB for sites {unique_site_ids}")
-            except Exception as e:
-                print(f"     ! data consumption calculation failed: {e}")
-
-        try:
-            add_data_devices_section_to_docx(
-                out_path,
-                bridge_name=bridge_display_name,
-                data_usage_mb=data_usage_mb,
-                chart_start=pilot_start,
-                chart_end=pilot_finish,
-                sensors=accel_sensors,  # Use accel_sensors for checkers
-                counter=counter,
+            generate_bridge_docx(
+                code_name=code_name,
+                template=template,
+                out_dir=out_dir,
+                bridge_number=idx,
+                data=bridge_data,
             )
         except Exception as exc:
-            print(f"     ! data/devices section failed: {exc}")
-
-        try:
-            add_battery_section_to_docx(out_path, sensors=accel_sensors, counter=counter)
-        except Exception as exc:
-            print(f"     ! battery section failed: {exc}")
-
-        try:
-            add_signal_section_to_docx(out_path, sensors=accel_sensors, counter=counter)
-        except Exception as exc:
-            print(f"     ! signal section failed: {exc}")
-
-        try:
-            add_strain_section_to_docx(out_path, sensors=accel_sensors, counter=counter)
-        except Exception as exc:
-            print(f"     ! strain section failed: {exc}")
-
-        try:
-            add_hpa_section_to_docx(out_path, sensors=accel_sensors, counter=counter)
-        except Exception as exc:
-            print(f"     ! HPA section failed: {exc}")
-
-        try:
-            add_charge_section_to_docx(out_path, sensors=accel_sensors, counter=counter)
-        except Exception as exc:
-            print(f"     ! charge section failed: {exc}")
-
-        try:
-            add_wls_section_to_docx(out_path, sensors=accel_sensors, counter=counter)
-        except Exception as exc:
-            print(f"     ! WLS section failed: {exc}")
-
-        # try:
-        #     add_strain_appendix_section_to_docx(out_path, graphs_dir, stats_csv, counter)
-        # except Exception as exc:
-        #     print(f"     ! strain appendix section failed: {exc}")
+            print(f"     ! generate_bridge_docx failed for {code_name}: {exc}")
 
 
 def add_deformation_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     graphs_dir: Path,
     stats_csv: Path | None = None,
     bridge_name: str = "",
@@ -906,8 +919,6 @@ def add_deformation_section_to_docx(
     bridge_number: int = 1,
 ) -> None:
     """Append section 1.1 (deformation) to the document, after the bridge content."""
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     # Remove any leftover {DEFORMATION_SECTION} placeholder paragraphs
     body = doc.element.body
@@ -1062,12 +1073,11 @@ def add_deformation_section_to_docx(
     # Add page break after section
     add_page_break(doc)
 
-    doc.save(str(docx_path))
-    print(f"  ✓ Added deformation section to {docx_path}")
+    print(f"  [OK] Added deformation section")
 
 
 def add_temperature_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     graphs_dir: Path,
     counter: Counter | None = None,
     stats_csv: Path | None = None,
@@ -1075,8 +1085,6 @@ def add_temperature_section_to_docx(
     bridge_number: int = 1,
 ) -> None:
     """Append 1.1.2 temperature section after the last element in the document body."""
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
     body = doc.element.body
     children = list(body)
     anchor_el = children[-2] if children[-1].tag.endswith('}sectPr') and len(children) > 1 else children[-1]
@@ -1213,12 +1221,11 @@ def add_temperature_section_to_docx(
     # Add page break after section
     add_page_break(doc)
 
-    doc.save(str(docx_path))
-    print(f"  ✓ Added temperature section to {docx_path}")
+    print(f"  [OK] Added temperature section")
 
 
 def add_acceleration_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     graphs_dir: Path,
     accel_stats_csv: Path | None = None,
     bridge_name: str = "",
@@ -1226,8 +1233,6 @@ def add_acceleration_section_to_docx(
     bridge_number: int = 1,
 ) -> None:
     """Append 1.1.3 acceleration section after the last element in the document body."""
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
     body = doc.element.body
     children = list(body)
     # anchor = last non-sectPr element
@@ -1338,12 +1343,11 @@ def add_acceleration_section_to_docx(
     # Add page break after section
     add_page_break(doc)
 
-    doc.save(str(docx_path))
-    print(f"  ✓ Added acceleration section to {docx_path}")
+    print(f"  [OK] Added acceleration section")
 
 
 def add_wls_raw_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     graphs_dir: Path,
     sensors: list | None = None,
     counter: Counter | None = None,
@@ -1352,8 +1356,6 @@ def add_wls_raw_section_to_docx(
     """Append section 1.1.4 (water level raw data charts) after the last element in the document body.
     Shows charts for waterlevel sensors; if none exist, inserts an empty-section notice.
     """
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
     body = doc.element.body
     children = list(body)
     anchor_el = children[-2] if children[-1].tag.endswith('}sectPr') and len(children) > 1 else children[-1]
@@ -1372,14 +1374,13 @@ def add_wls_raw_section_to_docx(
 
     wls_sensors = [
         s for s in (sensors or [])
-        if s.get("type", "").lower() == "waterlevel"
+        if (s.get("type") or "").lower() == "waterlevel"
     ]
 
     if not wls_sensors:
         p = doc.add_paragraph("Η γέφυρα δεν έχει αισθητήρες μέτρησης της στάθμης υδάτων.")
         ins(p)
-        doc.save(str(docx_path))
-        print(f"  ✓ Added WLS raw section (no sensors) to {docx_path}")
+        print(f"  [OK] Added WLS raw section (no sensors)")
         return
 
     p = doc.add_paragraph(
@@ -1420,19 +1421,16 @@ def add_wls_raw_section_to_docx(
     # Add page break after section
     add_page_break(doc)
 
-    doc.save(str(docx_path))
-    print(f"  ✓ Added WLS raw section to {docx_path}")
+    print(f"  [OK] Added WLS raw section")
 
 
 def add_processed_data_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     graphs_dir: Path,
     counter: Counter | None = None,
     bridge_number: int = 1,
 ) -> None:
     """Append section 1.2 (processed/algorithmic results) after the last element in the document body."""
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
     body = doc.element.body
     children = list(body)
     anchor_el = children[-2] if children[-1].tag.endswith('}sectPr') and len(children) > 1 else children[-1]
@@ -1627,8 +1625,7 @@ def add_processed_data_section_to_docx(
     # Add page break after section
     add_page_break(doc)
 
-    doc.save(str(docx_path))
-    print(f"  ✓ Added processed data section to {docx_path}")
+    print(f"  [OK] Added processed data section")
 
 
 def _insert_after_paragraph(anchor_para, new_element) -> None:
@@ -1637,7 +1634,7 @@ def _insert_after_paragraph(anchor_para, new_element) -> None:
 
 
 def add_data_devices_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     bridge_name: str = "",
     data_usage_mb: str = "",
     chart_start: str = "",
@@ -1647,49 +1644,29 @@ def add_data_devices_section_to_docx(
     bridge_number: int = 1,
 ) -> None:
     """Append section 1.4 (data consumption + sensor table) at end of document body."""
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
-    # Use API-based device type counting for accuracy
+    # Count device types from bridge API sensor metadata
     strain_count = 0
     accel_count = 0
     gw_count = 0
     
     if sensors:
-        # Extract device IDs
-        device_ids = [s.get("device_id") for s in sensors if s.get("device_id")]
-        
-        if device_ids:
-            print(f"     Found {len(device_ids)} devices, counting types via API...")
-            type_counts = count_device_types(device_ids, use_code_name=True)
-            print(f"     API type counts: {type_counts}")
-            
-            # Map API code names to table categories
-            for device_type, count in type_counts.items():
-                device_type_upper = device_type.upper()
-                if device_type_upper in ("HPA", "MRT", "DISP", "2DHRT"):
-                    accel_count += count
-                elif device_type_upper in ("STRAIN", "STRED", "4CHSTR"):
-                    strain_count += count
-                elif device_type_upper in ("SNMX", "WLS_S", "WLS_A"):
-                    gw_count += count
-        else:
-            print(f"     No device IDs found, using manual type counting")
-            # Fallback to manual counting if no device IDs
-            for s in sensors:
-                stype = s.get("type", "")
-                if stype == "strain":
-                    strain_count += 1
-                elif stype.lower() == "accelerometer":
-                    accel_count += 1
-                elif stype in ("GW", "SNMX", "SNMX Gateway"):
-                    gw_count += 1
+        # Count devices by type from the bridge API sensor metadata (no extra API calls)
+        for s in sensors:
+            stype = (s.get("type") or "").lower()
+            code_name = (s.get("Code_name") or s.get("code_name") or "").lower()
+            if stype == "strain" or "strain" in stype:
+                strain_count += 1
+            elif stype in ("accelerometer", "accel") or "-ac-" in code_name:
+                accel_count += 1
+            elif stype in ("gw", "snmx", "snmx gateway", "gateway", "gateaway"):
+                gw_count += 1
 
     print(f"     DEBUG sensors section: strain={strain_count} accel={accel_count} gw={gw_count} total_sensors={len(sensors) if sensors else 0}")
 
     mb_text = data_usage_mb if data_usage_mb else "______"
-    start_text = chart_start if chart_start else "______"
-    end_text = chart_end if chart_end else "______"
+    start_text = _format_date_el(chart_start) if chart_start else "______"
+    end_text = _format_date_el(chart_end) if chart_end else "______"
     bridge_display = bridge_name if bridge_name else ""
 
     p = doc.add_paragraph()
@@ -1757,12 +1734,11 @@ def add_data_devices_section_to_docx(
     # Add page break after section
     add_page_break(doc)
 
-    doc.save(str(docx_path))
-    print(f"  ✓ Added data/devices section to {docx_path}")
+    print(f"  [OK] Added data/devices section")
 
 
 def add_influence_lines_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     code_name: str = "",
     data: Dict[str, Any] | None = None,
     counter: Counter | None = None,
@@ -1776,8 +1752,6 @@ def add_influence_lines_section_to_docx(
       - ReportText is used as the caption, with the placeholder "Σχήμα Χ"
         replaced by the sequential figure number within this section.
     """
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     p = doc.add_paragraph()
     p.style = "Heading 4"
@@ -1800,8 +1774,7 @@ def add_influence_lines_section_to_docx(
 
     if not influence_lines:
         p = doc.add_paragraph("Λόγω ιδιαιτερότητας του στατικού φορέα, κρίθηκε σκόπιμο να μην παρουσιαστούν Γραμμές Επιρροής για αυτή την γέφυρα.")
-        doc.save(str(docx_path))
-        print(f"  ✓ Added influence lines section (no data) to {docx_path}")
+        print(f"  [OK] Added influence lines section (no data)")
         return
 
     def _clean_text(text: str) -> str:
@@ -1863,21 +1836,19 @@ def add_influence_lines_section_to_docx(
     # Add page break after section
     add_page_break(doc)
 
-    doc.save(str(docx_path))
-    print(f"  ✓ Added influence lines section to {docx_path}")
+    print(f"  [OK] Added influence lines section")
 
 
 def add_battery_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     sensors: list | None = None,
     counter: Counter | None = None,
     bridge_number: int = 1,
+    precomputed: dict | None = None,
+    pilot_finish: str = "",
 ) -> None:
     """Append section 1.4.2 (battery status table) at end of document body."""
     from datetime import datetime
-
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
@@ -1915,6 +1886,7 @@ def add_battery_section_to_docx(
     # Add row for each sensor with battery data
     if sensors:
         print(f"     DEBUG battery section: processing {len(sensors)} sensors")
+        battery_results = _batch_check_sensors(sensors, check_battery, precomputed=precomputed)
         for sensor in sensors:
             device_id = sensor.get("device_id", "")
             # Try multiple fields for sensor name from bridge API
@@ -1924,24 +1896,26 @@ def add_battery_section_to_docx(
                           sensor.get("sensor_code", "") or
                           sensor.get("device_id", ""))
             site_id = sensor.get("site_id", "")
-            print(f"     DEBUG sensor: device_id={device_id}, name={sensor_name}, site_id={site_id}, keys={list(sensor.keys())}")
+            print(f"     DEBUG sensor: device_id={device_id}, name={sensor_name}, site_id={site_id}")
 
             if device_id:
-                try:
-                    result = check_battery(device_id)
+                result = battery_results.get(device_id, {})
+                if result.get("ok") and result.get("metrics", {}).get("Battery Voltage"):
                     voltage = result.get("metrics", {}).get("Battery Voltage", "")
-                    status = "ΚΑΛΗ" if result.get("ok") else "ΑΔΥΝΑΜΗ"
+                    status = "ΚΑΛΗ"
                     _explain = result.get("explain", "")
                     _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                     comments = " ".join(_upper_words) if _upper_words else _explain
                     latest_time = result.get("latest_time", "")
-                    # Don't use battery API code_name as it may be generic (e.g., "STRED")
-                    # Keep the sensor name from sensor data
-                except Exception as e:
-                    print(f"     ! battery check failed for {sensor_name}: {e}")
-                    voltage = ""
+                elif result.get("ok"):
+                    voltage = "—"
+                    status = "ΚΑΛΗ"
+                    comments = "Η μπαταρία είναι εντός ορίων (χωρίς ακριβή τιμή)"
+                    latest_time = result.get("latest_time", "")
+                else:
+                    voltage = "—"
                     status = "N/A"
-                    comments = "Σφάλμα ελέγχου"
+                    comments = result.get("error", "Σφάλμα ελέγχου")
                     latest_time = ""
             else:
                 voltage = ""
@@ -1949,9 +1923,11 @@ def add_battery_section_to_docx(
                 comments = "Δεν υπάρχει device_id"
                 latest_time = ""
 
-            # Use current time if API didn't return one
-            if not latest_time:
-                latest_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            # Use pilot finish date at 14:00
+            if pilot_finish:
+                latest_time = _format_date_el(pilot_finish) + " 14:00"
+            else:
+                latest_time = _format_date_el(latest_time) or datetime.now().strftime("%d/%m/%Y 14:00")
 
             # Fallback to device_id if sensor_name is still empty
             if not sensor_name:
@@ -1984,21 +1960,18 @@ def add_battery_section_to_docx(
     # Add page break after section
     add_page_break(doc)
     
-    doc.save(str(docx_path))
-    print(f"  ✓ Added battery section to {docx_path}")
+    print(f"  [OK] Added battery section")
 
 
 def add_signal_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     sensors: list | None = None,
     counter: Counter | None = None,
     bridge_number: int = 1,
+    pilot_finish: str = "",
 ) -> None:
     """Append section 1.4.3 (RSSI signal table) at end of document body."""
     from datetime import datetime
-
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
@@ -2036,6 +2009,7 @@ def add_signal_section_to_docx(
     # Add row for each sensor with RSSI data
     if sensors:
         print(f"     DEBUG signal section: processing {len(sensors)} sensors")
+        signal_results = _batch_check_sensors(sensors, check_signal)
         for sensor in sensors:
             device_id = sensor.get("device_id", "")
             # Try multiple fields for sensor name from bridge API
@@ -2045,22 +2019,21 @@ def add_signal_section_to_docx(
                            sensor.get("sensor_code", "") or
                            sensor.get("device_id", ""))
             site_id = sensor.get("site_id", "")
-            print(f"     DEBUG sensor: device_id={device_id}, name={sensor_name}, site_id={site_id}, keys={list(sensor.keys())}")
+            print(f"     DEBUG sensor: device_id={device_id}, name={sensor_name}, site_id={site_id}")
 
             if device_id:
-                try:
-                    result = check_signal(device_id)
+                result = signal_results.get(device_id, {})
+                if result.get("ok"):
                     rssi = result.get("metrics", {}).get("RSSI", "")
-                    status = "Καλό" if result.get("ok") else "Αδύναμο"
+                    status = "Καλό"
                     _explain = result.get("explain", "")
                     _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                     comments = " ".join(_upper_words) if _upper_words else _explain
                     latest_time = result.get("latest_time", "")
-                except Exception as e:
-                    print(f"     ! RSSI check failed for {sensor_name}: {e}")
+                else:
                     rssi = ""
                     status = "N/A"
-                    comments = "Σφάλμα ελέγχου"
+                    comments = result.get("error", "Σφάλμα ελέγχου")
                     latest_time = ""
             else:
                 rssi = ""
@@ -2068,9 +2041,9 @@ def add_signal_section_to_docx(
                 comments = "Δεν υπάρχει device_id"
                 latest_time = ""
 
-            # Use current time if API didn't return one
+            # Use pilot finish date if no specific timestamp available
             if not latest_time:
-                latest_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                latest_time = pilot_finish or datetime.now().strftime("%d/%m/%Y")
 
             # Fallback to device_id if sensor_name is still empty
             if not sensor_name:
@@ -2103,23 +2076,26 @@ def add_signal_section_to_docx(
     # Add page break after section
     add_page_break(doc)
     
-    doc.save(str(docx_path))
-    print(f"  ✓ Added signal section to {docx_path}")
+    print(f"  [OK] Added signal section")
 
 
 def add_strain_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     sensors: list | None = None,
     counter: Counter | None = None,
     bridge_number: int = 1,
+    strain_14h: dict | None = None,
+    precomputed: dict | None = None,
+    pilot_finish: str = "",
 ) -> None:
     """Append section 1.4.4 (strain quality table) at end of document body.
     Only processes sensors with type 'strain' (SG sensors).
+
+    If strain_14h is provided (from temp-compensated chart generation),
+    uses the 14:00 pilot-end-day values instead of calling check_strain API.
     """
     from datetime import datetime
 
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
@@ -2155,10 +2131,13 @@ def add_strain_section_to_docx(
         tcPr.append(shd)
 
     # Filter for strain sensors (SG sensors) and add row for each
-    strain_sensors = [s for s in sensors if "strain" in s.get("type", "").lower()] if sensors else []
+    strain_sensors = [s for s in sensors if "strain" in (s.get("type") or "").lower()] if sensors else []
     
     if strain_sensors:
         print(f"     DEBUG strain section: processing {len(strain_sensors)} strain sensors")
+        use_14h = strain_14h is not None and len(strain_14h) > 0
+        if not use_14h:
+            strain_results = _batch_check_sensors(strain_sensors, check_strain, precomputed=precomputed)
         for sensor in strain_sensors:
             device_id = sensor.get("device_id", "")
             # Try multiple fields for sensor name from bridge API
@@ -2168,38 +2147,39 @@ def add_strain_section_to_docx(
                            sensor.get("sensor_code", "") or
                            sensor.get("device_id", ""))
             site_id = sensor.get("site_id", "")
-            print(f"     DEBUG strain sensor: device_id={device_id}, name={sensor_name}, site_id={site_id}, type={sensor.get('type')}")
 
             if device_id:
-                try:
-                    result = check_strain(device_id)
-                    strain_value = result.get("metrics", {}).get("Strain", "")
-                    status = "Καλή" if result.get("ok") else "Αδύναμη"
-                    _explain = result.get("explain", "")
-                    _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
-                    comments = " ".join(_upper_words) if _upper_words else _explain
-                    latest_time = result.get("latest_time", "")
-                    # Round strain value to 3 decimals if it's a number
-                    if strain_value:
-                        try:
-                            strain_value = f"{float(strain_value):.3f}"
-                        except ValueError:
-                            pass
-                except Exception as e:
-                    print(f"     ! strain check failed for {sensor_name}: {e}")
-                    strain_value = ""
-                    status = "N/A"
-                    comments = "Σφάλμα ελέγχου"
-                    latest_time = ""
+                if use_14h and sensor_name in strain_14h:
+                    v14 = strain_14h[sensor_name]
+                    strain_value = v14.get("strain", "")
+                    latest_time = v14.get("timestamp", "")
+                    status = "Καλή"
+                    comments = f"Μέτρηση 14:00 (compensated)"
+                else:
+                    result = strain_results.get(device_id, {}) if not use_14h else {}
+                    if result.get("ok"):
+                        strain_value = result.get("metrics", {}).get("Strain", "")
+                        status = "Καλή"
+                        _explain = result.get("explain", "")
+                        _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
+                        comments = " ".join(_upper_words) if _upper_words else _explain
+                        latest_time = result.get("latest_time", "")
+                    else:
+                        strain_value = ""
+                        status = "N/A"
+                        comments = result.get("error", "Σφάλμα ελέγχου")
+                        latest_time = ""
             else:
                 strain_value = ""
                 status = "N/A"
                 comments = "Δεν υπάρχει device_id"
                 latest_time = ""
 
-            # Use current time if API didn't return one
-            if not latest_time:
-                latest_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            # Use pilot finish date at 14:00
+            if pilot_finish:
+                latest_time = _format_date_el(pilot_finish) + " 14:00"
+            else:
+                latest_time = _format_date_el(latest_time) or datetime.now().strftime("%d/%m/%Y 14:00")
 
             # Fallback to device_id if sensor_name is still empty
             if not sensor_name:
@@ -2235,23 +2215,26 @@ def add_strain_section_to_docx(
     # Add page break after section
     add_page_break(doc)
     
-    doc.save(str(docx_path))
-    print(f"  ✓ Added strain section to {docx_path}")
+    print(f"  [OK] Added strain section")
 
 
 def add_hpa_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     sensors: list | None = None,
     counter: Counter | None = None,
     bridge_number: int = 1,
+    hpa_14h: dict | None = None,
+    precomputed: dict | None = None,
+    pilot_finish: str = "",
 ) -> None:
     """Append section 1.4.5 (HPA/accelerometer quality table) at end of document body.
     Only processes sensors with type 'Accelerometer' (AC sensors).
+
+    If hpa_14h is provided (from accel highrate chart generation),
+    uses the 14:00 pilot-end-day values instead of calling check_hpa API.
     """
     from datetime import datetime
 
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
@@ -2287,10 +2270,13 @@ def add_hpa_section_to_docx(
         tcPr.append(shd)
 
     # Filter for accelerometer sensors (AC sensors) and add row for each
-    accel_sensors = [s for s in sensors if s.get("type", "").lower() == "accelerometer"] if sensors else []
+    accel_sensors = [s for s in sensors if (s.get("type") or "").lower() in ("accelerometer", "accel", "vibration")] if sensors else []
     
     if accel_sensors:
         print(f"     DEBUG HPA section: processing {len(accel_sensors)} accelerometer sensors")
+        use_14h = hpa_14h is not None and len(hpa_14h) > 0
+        if not use_14h:
+            hpa_results = _batch_check_sensors(accel_sensors, check_hpa, precomputed=precomputed)
         for sensor in accel_sensors:
             device_id = sensor.get("device_id", "")
             # Try multiple fields for sensor name from bridge API
@@ -2300,32 +2286,39 @@ def add_hpa_section_to_docx(
                            sensor.get("sensor_code", "") or
                            sensor.get("device_id", ""))
             site_id = sensor.get("site_id", "")
-            print(f"     DEBUG HPA sensor: device_id={device_id}, name={sensor_name}, site_id={site_id}, type={sensor.get('type')}")
 
             if device_id:
-                try:
-                    result = check_hpa(device_id)
-                    hpa_value = result.get("metrics", {}).get("HPA", "")
-                    status = "Καλή" if result.get("ok") else "Κακή"
-                    _explain = result.get("explain", "")
-                    _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
-                    comments = " ".join(_upper_words) if _upper_words else _explain
-                    latest_time = result.get("latest_time", "")
-                except Exception as e:
-                    print(f"     ! HPA check failed for {sensor_name}: {e}")
-                    hpa_value = ""
-                    status = "N/A"
-                    comments = "Σφάλμα ελέγχου"
-                    latest_time = ""
+                if use_14h and sensor_name in hpa_14h:
+                    v14 = hpa_14h[sensor_name]
+                    hpa_value = v14.get("hpa", "")
+                    latest_time = v14.get("timestamp", "")
+                    status = "Καλή"
+                    comments = f"Μέτρηση 14:00 (raw)"
+                else:
+                    result = hpa_results.get(device_id, {}) if not use_14h else {}
+                    if result.get("ok"):
+                        hpa_value = result.get("metrics", {}).get("HPA", "")
+                        status = "Καλή"
+                        _explain = result.get("explain", "")
+                        _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
+                        comments = " ".join(_upper_words) if _upper_words else _explain
+                        latest_time = result.get("latest_time", "")
+                    else:
+                        hpa_value = ""
+                        status = "N/A"
+                        comments = result.get("error", "Σφάλμα ελέγχου")
+                        latest_time = ""
             else:
                 hpa_value = ""
                 status = "N/A"
                 comments = "Δεν υπάρχει device_id"
                 latest_time = ""
 
-            # Use current time if API didn't return one
-            if not latest_time:
-                latest_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            # Use pilot finish date at 14:00
+            if pilot_finish:
+                latest_time = _format_date_el(pilot_finish) + " 14:00"
+            else:
+                latest_time = _format_date_el(latest_time) or datetime.now().strftime("%d/%m/%Y 14:00")
 
             # Fallback to device_id if sensor_name is still empty
             if not sensor_name:
@@ -2358,15 +2351,16 @@ def add_hpa_section_to_docx(
     # Add page break after section
     add_page_break(doc)
     
-    doc.save(str(docx_path))
-    print(f"  ✓ Added HPA section to {docx_path}")
+    print(f"  [OK] Added HPA section")
 
 
 def add_charge_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     sensors: list | None = None,
     counter: Counter | None = None,
     bridge_number: int = 1,
+    precomputed: dict | None = None,
+    pilot_finish: str = "",
 ) -> None:
     """Append section 1.4.6 (charge status table) at end of document body.
     Only processes sensors with type 'gateway' (GW sensors).
@@ -2375,14 +2369,12 @@ def add_charge_section_to_docx(
     from datetime import datetime
 
     # Filter for gateway sensors (GW sensors)
-    gateway_sensors = [s for s in sensors if s.get("type", "").lower() in ["gateway", "gateaway"]] if sensors else []
+    gateway_sensors = [s for s in sensors if (s.get("type") or "").lower() in ["gateway", "gateaway", "gw", "snmx"]] if sensors else []
     
     if not gateway_sensors:
         print(f"     ! No gateway sensors found, skipping charge section")
         return
 
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
@@ -2419,6 +2411,7 @@ def add_charge_section_to_docx(
 
     # Add row for each gateway sensor
     print(f"     DEBUG charge section: processing {len(gateway_sensors)} gateway sensors")
+    charge_results = _batch_check_sensors(gateway_sensors, check_charge, precomputed=precomputed)
     for sensor in gateway_sensors:
         device_id = sensor.get("device_id", "")
         # Try multiple fields for sensor name from bridge API
@@ -2431,19 +2424,18 @@ def add_charge_section_to_docx(
         print(f"     DEBUG charge sensor: device_id={device_id}, name={sensor_name}, site_id={site_id}, type={sensor.get('type')}")
 
         if device_id:
-            try:
-                result = check_charge(device_id)
+            result = charge_results.get(device_id, {})
+            if result.get("ok"):
                 charge_value = result.get("metrics", {}).get("Charge", "")
-                status = "Καλή" if result.get("ok") else "Αδύναμη"
+                status = "Καλή"
                 _explain = result.get("explain", "")
                 _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                 comments = " ".join(_upper_words) if _upper_words else _explain
                 latest_time = result.get("latest_time", "")
-            except Exception as e:
-                print(f"     ! charge check failed for {sensor_name}: {e}")
+            else:
                 charge_value = ""
                 status = "N/A"
-                comments = "Σφάλμα ελέγχου"
+                comments = result.get("error", "Σφάλμα ελέγχου")
                 latest_time = ""
         else:
             charge_value = ""
@@ -2451,9 +2443,11 @@ def add_charge_section_to_docx(
             comments = "Δεν υπάρχει device_id"
             latest_time = ""
 
-        # Use current time if API didn't return one
+        # Use pilot finish date if no specific timestamp available
         if not latest_time:
-            latest_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            latest_time = _format_date_el(pilot_finish) or datetime.now().strftime("%d/%m/%Y")
+        else:
+            latest_time = _format_date_el(latest_time)
 
         # Fallback to device_id if sensor_name is still empty
         if not sensor_name:
@@ -2486,15 +2480,16 @@ def add_charge_section_to_docx(
     # Add page break after section
     add_page_break(doc)
     
-    doc.save(str(docx_path))
-    print(f"  ✓ Added charge section to {docx_path}")
+    print(f"  [OK] Added charge section")
 
 
 def add_wls_section_to_docx(
-    docx_path: Path,
+    doc: Document,
     sensors: list | None = None,
     counter: Counter | None = None,
     bridge_number: int = 1,
+    precomputed: dict | None = None,
+    pilot_finish: str = "",
 ) -> None:
     """Append section 1.4.7 (water level sensor table) at end of document body.
     Only processes sensors with type 'waterlevel' (WL sensors).
@@ -2503,14 +2498,12 @@ def add_wls_section_to_docx(
     from datetime import datetime
 
     # Filter for waterlevel sensors (WL sensors)
-    wls_sensors = [s for s in sensors if s.get("type", "").lower() == "waterlevel"] if sensors else []
+    wls_sensors = [s for s in sensors if (s.get("type") or "").lower() == "waterlevel"] if sensors else []
     
     if not wls_sensors:
         print(f"     ! No waterlevel sensors found, skipping WLS section")
         return
 
-    doc = Document(str(docx_path))
-    _set_doc_font(doc)
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
@@ -2547,6 +2540,7 @@ def add_wls_section_to_docx(
 
     # Add row for each waterlevel sensor
     print(f"     DEBUG WLS section: processing {len(wls_sensors)} waterlevel sensors")
+    wls_results = _batch_check_sensors(wls_sensors, check_wls, precomputed=precomputed)
     for sensor in wls_sensors:
         device_id = sensor.get("device_id", "")
         # Try multiple fields for sensor name from bridge API
@@ -2559,21 +2553,20 @@ def add_wls_section_to_docx(
         print(f"     DEBUG WLS sensor: device_id={device_id}, name={sensor_name}, site_id={site_id}, type={sensor.get('type')}")
 
         if device_id:
-            try:
-                result = check_wls(device_id)
+            result = wls_results.get(device_id, {})
+            if result.get("ok"):
                 water_level = result.get("metrics", {}).get("Water Level", "")
                 latest = result.get("metrics", {}).get("Latest", "")
-                status = "Καλή" if result.get("ok") else "Αδύναμη"
+                status = "Καλή"
                 _explain = result.get("explain", "")
                 _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                 comments = " ".join(_upper_words) if _upper_words else _explain
                 latest_time = result.get("latest_time", "")
-            except Exception as e:
-                print(f"     ! WLS check failed for {sensor_name}: {e}")
+            else:
                 water_level = ""
                 latest = ""
                 status = "N/A"
-                comments = "Σφάλμα ελέγχου"
+                comments = result.get("error", "Σφάλμα ελέγχου")
                 latest_time = ""
         else:
             water_level = ""
@@ -2582,9 +2575,11 @@ def add_wls_section_to_docx(
             comments = "Δεν υπάρχει device_id"
             latest_time = ""
 
-        # Use current time if API didn't return one
+        # Use pilot finish date if no specific timestamp available
         if not latest_time:
-            latest_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            latest_time = _format_date_el(pilot_finish) or datetime.now().strftime("%d/%m/%Y")
+        else:
+            latest_time = _format_date_el(latest_time)
 
         # Fallback to device_id if sensor_name is still empty
         if not sensor_name:
@@ -2620,9 +2615,23 @@ def add_wls_section_to_docx(
     # Add page break after section
     add_page_break(doc)
     
-    doc.save(str(docx_path))
-    print(f"  ✓ Added WLS section to {docx_path}")
+    print(f"  [OK] Added WLS section")
 
+
+
+def _apply_rms_args(args) -> None:
+    """Hand the --rms-* flags to rms_event_detection.configure(), then print
+    the active values once so the run log records what detected the events."""
+    import rms_event_detection
+    mapping = {"rms_window": "rms_window_seconds", "rms_noise": "noise_threshold",
+               "rms_std_mult": "threshold_std_mult", "rms_min_duration": "min_duration_seconds",
+               "rms_min_amplitude": "min_amplitude", "rms_max_duration": "max_duration_seconds",
+               "rms_candidates": "n"}
+    overrides = {name: getattr(args, flag) for flag, name in mapping.items()
+                 if getattr(args, flag, None) is not None}
+    if overrides:
+        rms_event_detection.configure(**overrides)
+    print(rms_event_detection.describe())
 
 def cli_main() -> None:
     ap = argparse.ArgumentParser(description="Generate bridge reports from API + Excel.")
@@ -2638,7 +2647,21 @@ def cli_main() -> None:
                     help="Also write a .tags.json file per bridge for debugging.")
     ap.add_argument("--api-code-name", default=None,
                     help="Fetch site IDs from bridge API instead of Excel (e.g. ΚΜΑ_006_Α07).")
+    rms = ap.add_argument_group(
+        "RMS event detection",
+        "Parameters of the GUI's «Detect events» method used for the acceleration "
+        "events (see rms_event_detection.py). Defaults are the GUI's; the same names "
+        "can be set as environment variables RMS_*.")
+    rms.add_argument("--rms-window", type=float, metavar="SEC", help="RMS envelope window (default 0.5 s)")
+    rms.add_argument("--rms-noise", type=float, metavar="MG", help="|a| below this is zeroed (default 1 mg)")
+    rms.add_argument("--rms-std-mult", type=float, metavar="K", help="threshold = mean + K·sd (default 1.5)")
+    rms.add_argument("--rms-min-duration", metavar="SEC", help="shortest event kept (default 1 s; 'none' = 10 samples)")
+    rms.add_argument("--rms-min-amplitude", type=float, metavar="MG", help="smallest peak kept (default 5 mg; 0 disables)")
+    rms.add_argument("--rms-max-duration", type=float, metavar="SEC", help="longest event kept (default 60 s; 0 disables)")
+    rms.add_argument("--rms-candidates", type=int, metavar="N", help="over-detection cap (default 60)")
     args = ap.parse_args()
+    _apply_rms_args(args)
+
 
     column: str | int = int(args.column) if args.column.isdigit() else args.column
     process(
@@ -2658,7 +2681,7 @@ def cli_main() -> None:
 # ---------------------------------------------------------------------------
 def read_bridges_txt(txt_path: Path) -> list[str]:
     """Read one code_name per line from a .txt file, skip empty lines and comments."""
-    lines = txt_path.read_text(encoding="utf-8").splitlines()
+    lines = txt_path.read_text(encoding="utf-8-sig").splitlines()
     return [l.strip().rstrip(".") for l in lines if l.strip() and not l.strip().startswith("#")]
 
 
@@ -2786,18 +2809,32 @@ def generate_report(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Step 1: render and save one .docx per bridge using generate_bridge_docx
+    # Process bridges in parallel using ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     bridge_paths: list[Path] = []
-    for idx, code_name in enumerate(code_names, start=1):
-        print(f"  [{idx}] Fetching {code_name}...")
-        bp = generate_bridge_docx(
-            code_name=code_name,
-            template=bridge_template,
-            out_dir=out_dir,
-            extra_tags=global_tags,
-            bridge_number=idx,
-        )
-        if bp:
-            bridge_paths.append(bp)
+    results: dict = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futures = {}
+        for idx, code_name in enumerate(code_names, start=1):
+            f = ex.submit(
+                generate_bridge_docx,
+                code_name=code_name,
+                template=bridge_template,
+                out_dir=out_dir,
+                extra_tags=global_tags,
+                bridge_number=idx,
+            )
+            futures[f] = idx
+        for f in as_completed(futures):
+            idx = futures[f]
+            try:
+                bp = f.result()
+                if bp:
+                    results[idx] = bp
+            except Exception as exc:
+                print(f"  ! Bridge [{idx}] failed: {exc}")
+    # Preserve original order
+    bridge_paths = [results[i] for i in sorted(results) if i in results]
 
     print(f"\nPer-bridge files: {[str(p) for p in bridge_paths]}")
 
@@ -2812,9 +2849,16 @@ def generate_report(
     for bridge_path in bridge_paths:
         bridge_doc = Document(str(bridge_path))
         add_page_break(main_doc)
+        _strip_trailing_logo(bridge_doc)
         append_docx_to(main_doc, bridge_doc)
 
+    add_ellada2_logo(main_doc)
     main_doc.save(str(out_path))
+    try:
+        PILOT_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(out_path), str(PILOT_REPORTS_DIR / out_path.name))
+    except Exception as e:
+        print(f"     ! Failed to copy combined report to pilot reports dir: {e}")
     print(f"Report saved:     {out_path}")
 
 
