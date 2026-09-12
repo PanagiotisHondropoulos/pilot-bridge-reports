@@ -15,6 +15,10 @@ from __future__ import annotations
 import argparse
 
 import cover_page
+# Πλαίσιο ερμηνείας + Συντελεστές, sections 1 and 2. Shared byte-for-byte
+# with the Bimonthly, TER and Monthly report projects -- see the docstring
+# in report_preamble.py.
+import report_preamble
 import copy
 import io
 import json
@@ -793,6 +797,23 @@ def generate_bridge_docx(
 
     doc = Document(str(out_path))
     _set_doc_font(doc)
+
+    # Πλαίσιο ερμηνείας + Συντελεστές: sections 1 and 2, ahead of the
+    # template's «Β. Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα».
+    # Nothing else in this report is numbered -- the template's own
+    # headings are lettered (Β.) and the per-bridge ones counted
+    # separately -- so unlike the other three report kinds there is
+    # nothing here to renumber. Anchored on the first heading rather
+    # than on its text so a retitled template still places them.
+    _preamble_anchor = next(
+        (p for p in doc.paragraphs
+         if p.style is not None and (p.style.name or "").startswith("Heading")
+         and p.text.strip()), None)
+    if _preamble_anchor is not None:
+        report_preamble.insert_before(
+            doc, _preamble_anchor, start_number=1, heading_level=2, body_size=10)
+    else:
+        print("     ! no heading found; Πλαίσιο ερμηνείας/Συντελεστές not inserted")
 
     # Pre-fetch all checker results in parallel (avoids sequential API calls)
     checker_results = _run_all_checkers(all_sensors) if all_sensors else {}
