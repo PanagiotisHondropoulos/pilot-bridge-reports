@@ -30,19 +30,34 @@ a deliberate departure from it, and the reason is written next to it.
   DEFAULT_MIN_AMPLITUDE_MG = 5.0
       GUI dialog pre-fill "5". A candidate whose own peak |a| is under 5 mg is
       dropped. This is the GUI's actual guard against reporting noise blips.
+      Measured against the MEAN-REMOVED window, i.e. against the amplitude of
+      the movement, not the absolute reading: raw HPA-Z carries ~998 mg of
+      gravity, so a comparison against the raw value passes every window ever
+      recorded and the guard never fires at all. In the GUI the operator
+      removes the mean by hand (Tools > Zero mean) before running the
+      detector, which is why this only ever misfired in the batch reports.
   DEFAULT_MAX_DURATION_SECONDS = 60.0
       GUI dialog pre-fill max(60, 20*dt, 1.1*peak span) = 60 s at 100 Hz. A
       candidate spanning longer than this is dropped (slow drift, not an
       event).
-  DEFAULT_MIN_DURATION_SECONDS = 1.0
+  DEFAULT_MIN_DURATION_SECONDS = 0.5
       DEPARTURE. The GUI passes nothing, so accel_core's fallback of 10
       samples (0.1 s at 100 Hz) applies -- and at that floor the detector
       returns its full quota of "events" on pure noise: on synthetic white
-      noise of sd 1.0/1.5/2.0 mg, the 5 mg amplitude filter alone leaves
-      0 / 3-4 / 12-17 false events per 2 minutes. With a 1 s floor as well,
-      0 at every sd, while genuine bursts are still found. The GUI's own
-      "no events" message describes a 1 s floor, so this is its stated intent
-      rather than a new rule.
+      noise of sd 1.0/1.5/2.0/3.0 mg, the 5 mg amplitude filter alone leaves
+      0 / 2 / 13 / 21 false events per 2 minutes. A floor of 0.5 s leaves
+      0 / 1 / 2 / 2.
+      This was 1.0 s, which is longer than a real event: a vehicle passage
+      on AMT-DOXA-AC-01 clears the RMS threshold for 0.5-1.0 s, so the 1 s
+      floor dropped the whole top of the record -- its nine strongest events
+      (53.4, 35.1, 30.5, 24.1, 24.0, 22.4, 22.2, 20.0, 19.1 mg, each lasting
+      0.53-0.99 s) were all discarded and the Δείκτης 3 top-20 median came
+      out at 11.6 mg instead of 16.1 mg. On that record every floor from the
+      10-sample fallback up to 0.5 s finds the same 28 events of >= 5 mg;
+      0.75 s already loses 7 of them. 0.5 s is therefore the longest floor
+      that costs no real event, and it is the strongest noise rejection
+      available at that price. It is also the RMS window width, below which
+      a genuine impulse cannot produce a narrower envelope bump anyway.
   DEFAULT_N = 60
       Over-detection cap. The GUI's _trim_to_neighbors doc requires the FULL
       candidate list before capping; callers keep the strongest few (top 5
@@ -79,7 +94,7 @@ DEFAULT_N = 60
 DEFAULT_RMS_WINDOW_SECONDS = 0.5
 DEFAULT_NOISE_THRESHOLD_MG = 1.0
 DEFAULT_THRESHOLD_STD_MULT = 1.5
-DEFAULT_MIN_DURATION_SECONDS = 1.0
+DEFAULT_MIN_DURATION_SECONDS = 0.5
 DEFAULT_MIN_AMPLITUDE_MG = 5.0
 DEFAULT_MAX_DURATION_SECONDS = 60.0
 
@@ -320,6 +335,13 @@ def detect_events(df: pd.DataFrame, n=_UNSET, rms_window_seconds=_UNSET, noise_t
     (a slowly-decaying segment is not a discrete event). Either filter is
     disabled by passing 0. Order is preserved: strongest peak first.
 
+    The min_amplitude comparison is made against the peak of the MEAN-REMOVED
+    window, using df's own mean -- the same zero-meaning extract_active_
+    segments does before building the envelope. Raw HPA-Z sits at ~998 mg of
+    gravity, so comparing the raw value against a 5 mg floor passes every
+    window unconditionally and silently disables the only guard against
+    reporting noise as an event.
+
     Returns [] when nothing survives -- callers decide what to show instead
     (the fixed-width peak windows, typically) and should say so in the
     report, because "no event" is a finding, not a failure.
@@ -336,8 +358,10 @@ def detect_events(df: pd.DataFrame, n=_UNSET, rms_window_seconds=_UNSET, noise_t
         min_duration_seconds=p["min_duration_seconds"],
         noise_threshold=p["noise_threshold"], threshold_std_mult=p["threshold_std_mult"])
     if min_amplitude > 0:
+        mean = np.nanmean(pd.to_numeric(df["Value"], errors="coerce").to_numpy(dtype=float))
         windows = [w for w in windows
-                   if pd.to_numeric(w["Value"], errors="coerce").abs().max() >= min_amplitude]
+                   if (pd.to_numeric(w["Value"], errors="coerce") - mean).abs().max()
+                   >= min_amplitude]
     if max_duration_seconds > 0:
         windows = [w for w in windows
                    if (w["Time"].max() - w["Time"].min()).total_seconds() <= max_duration_seconds]

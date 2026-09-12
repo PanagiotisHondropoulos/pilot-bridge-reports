@@ -61,6 +61,29 @@ def _get_session():
 # API helpers
 # ---------------------------------------------------------------------------
 
+def _cancelled() -> bool:
+    """Whether the caller has asked this run to stop.
+
+    Every fetch this project makes goes through _fetch_with_retry, so this
+    one check is the whole project's cancellation point. The flag lives in
+    GUI_Smart_Bridges/resensys_v3.py -- the GUI's Break button sets it there
+    -- and that module is importable only when the GUI is what started this
+    run (its adapter puts GUI_DIR on sys.path). A plain command-line run of
+    this project imports nothing, gets False, and behaves exactly as before.
+    """
+    try:
+        import resensys_v3
+    except Exception:
+        return False
+    return bool(resensys_v3.cancelled())
+
+
+def _raise_if_cancelled() -> None:
+    if _cancelled():
+        import resensys_v3
+        raise resensys_v3.FetchCancelled("cancelled by the caller")
+
+
 def _fetch_with_retry(url: str, payload: str, headers: dict,
                       max_attempts: int = 3, label: str = "") -> dict:
     import time
@@ -68,9 +91,11 @@ def _fetch_with_retry(url: str, payload: str, headers: dict,
     sleep_time = 1
     last_exc = None
     session = _get_session()
+    _raise_if_cancelled()
     acquire_slot()
     try:
         for attempt in range(max_attempts):
+            _raise_if_cancelled()
             try:
                 wait_for_gap()
                 resp = session.post(url, headers=headers, data=payload, timeout=120, verify=False)
