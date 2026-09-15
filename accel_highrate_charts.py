@@ -17,7 +17,8 @@ import os
 import sys
 from pathlib import Path
 
-from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
+from api_rate_limiter import (acquire_slot, is_client_error, note_server_failure, note_success,
+                              release_slot, retry_after_seconds, wait_for_gap)
 
 import api_bytes_tracker
 
@@ -96,6 +97,7 @@ def _fetch_hpa_data(sid: str, did: str, t_start: str, t_end: str, axis: str = "H
 
                 if resp.status_code == 204:
                     print(f"    ! {axis}: HTTP 204 (no data) — skipping retries")
+                    note_success()
                     return {"ok": False, "empty": True}
 
                 if resp.status_code in (502, 503, 504):
@@ -106,6 +108,7 @@ def _fetch_hpa_data(sid: str, did: str, t_start: str, t_end: str, axis: str = "H
                     return {"ok": False, "error": f"HTTP {resp.status_code}"}
 
                 resp.raise_for_status()
+                note_success()
                 data = resp.json()
                 if not data or data == []:
                     print(f"    ! {axis}: empty response — skipping retries")
@@ -117,15 +120,22 @@ def _fetch_hpa_data(sid: str, did: str, t_start: str, t_end: str, axis: str = "H
                     print(f"    ! {axis} client error (not retryable): {exc}")
                     return {"ok": False, "error": str(exc)}
                 last_exc = exc
+                note_server_failure()
                 print(f"    ! {axis} attempt {attempt + 1}/{max_attempts} failed: {exc}")
                 if attempt < max_attempts - 1:
                     jitter = random.uniform(0.5, 1.5)
-                    actual_sleep = sleep_time * jitter
+                    retry_after = retry_after_seconds(exc)
+                    if retry_after is not None:
+                        actual_sleep = min(max(sleep_time * jitter, retry_after), 300.0)
+                    else:
+                        actual_sleep = sleep_time * jitter
                     print(f"    ! {axis} retrying in {actual_sleep:.1f} seconds...")
                     time.sleep(actual_sleep)
                     sleep_time *= 2
             except Exception as exc:
                 last_exc = exc
+                if not is_client_error(exc):
+                    note_server_failure()
                 print(f"    ! {axis} attempt {attempt + 1}/{max_attempts} failed: {exc}")
                 if attempt < max_attempts - 1:
                     jitter = random.uniform(0.5, 1.5)

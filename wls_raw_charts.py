@@ -16,7 +16,8 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import requests
 
-from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
+from api_rate_limiter import (acquire_slot, is_client_error, note_server_failure, note_success,
+                              release_slot, wait_for_gap)
 
 
 RESENSYS_PLOT_URL = PORTAL_PLOT_URL
@@ -82,6 +83,7 @@ def _fetch_wls_data(sensor: dict, session: requests.Session, csrftoken: str) -> 
         finally:
             release_slot()
         response.raise_for_status()
+        note_success()
         data = response.json()
 
         if "data_page_json" not in data:
@@ -101,6 +103,8 @@ def _fetch_wls_data(sensor: dict, session: requests.Session, csrftoken: str) -> 
         return df
 
     except Exception as exc:
+        if not is_client_error(exc):
+            note_server_failure()
         print(f"    Error fetching WLS data for {code_name}: {exc}")
         return None
 

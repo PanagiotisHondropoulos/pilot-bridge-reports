@@ -23,7 +23,8 @@ import sys
 import os
 from pathlib import Path
 
-from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
+from api_rate_limiter import (acquire_slot, is_client_error, note_server_failure, note_success,
+                              release_slot, retry_after_seconds, wait_for_gap)
 
 from temp_utils import detect_and_convert_celsius
 
@@ -192,19 +193,27 @@ class DeformationReportSection:
 
                     if response.status_code == 204:
                         print(f"    HTTP 204 (no data) for {measurement_type}")
+                        note_success()
                         return None
                     if response.status_code >= 400 and response.status_code < 500:
                         print(f"    Client error {response.status_code} (not retryable)")
                         return None
 
                     response.raise_for_status()
+                    note_success()
                     data = response.json()
                     break
                 except Exception as e:
                     last_exc = e
+                    if not is_client_error(e):
+                        note_server_failure()
                     if attempt < max_attempts - 1:
                         print(f"    Retry {attempt + 1}/{max_attempts} for {measurement_type}: {e}")
-                        time.sleep(retry_sleep)
+                        retry_after = retry_after_seconds(e)
+                        if retry_after is not None:
+                            time.sleep(min(max(retry_sleep, retry_after), 300.0))
+                        else:
+                            time.sleep(retry_sleep)
                         retry_sleep *= 2
                     else:
                         print(f"    Error fetching data after {max_attempts} attempts: {e}")

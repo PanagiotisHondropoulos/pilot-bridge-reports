@@ -27,15 +27,28 @@ For parallel batch execution across processes, divide the budget: each process
 should get MAX_API_WORKERS=1 so the machine as a whole stays within the cap.
 The run_*.py batch scripts already do this and are unaffected by the new
 defaults.
+
+CIRCUIT BREAKER
+After API_FAILURE_THRESHOLD consecutive server failures the circuit opens and
+every further request waits out an API_COOLDOWN_SECONDS cooldown before it is
+allowed to start. `note_server_failure()` counts a failure, `note_success()`
+clears the count, and `wait_for_gap()` is what actually holds requests back
+while the circuit is open. The point is to stop hammering a server that is
+already down -- the Greek host is the only one we may talk to, so a run must
+back off from it rather than move elsewhere.
 """
 from __future__ import annotations
 
 import os
 import threading
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 MAX_CONCURRENT_REQUESTS = int(os.getenv("MAX_API_WORKERS", "4"))
 MIN_REQUEST_INTERVAL = float(os.getenv("API_MIN_REQUEST_INTERVAL", "0.75"))
+API_FAILURE_THRESHOLD = int(os.getenv("API_FAILURE_THRESHOLD", "5"))
+API_COOLDOWN_SECONDS = float(os.getenv("API_COOLDOWN_SECONDS", "60"))
 
 # Kept as private aliases: existing callers imported these names.
 _MAX_CONCURRENT_REQUESTS = MAX_CONCURRENT_REQUESTS
@@ -44,6 +57,14 @@ _MIN_REQUEST_INTERVAL = MIN_REQUEST_INTERVAL
 _request_semaphore = threading.Semaphore(MAX_CONCURRENT_REQUESTS)
 _next_slot_time: float = 0.0
 _schedule_lock = threading.Lock()
+
+_consecutive_failures = 0
+_circuit_open_until: float = 0.0
+_circuit_lock = threading.Lock()
+
+#: Longest single sleep while waiting out an open circuit. Bounded so the
+#: wait re-reads the remaining time instead of oversleeping a short cooldown.
+_CIRCUIT_POLL_SECONDS = 1.0
 
 
 def acquire_slot() -> None:
@@ -56,8 +77,81 @@ def release_slot() -> None:
     _request_semaphore.release()
 
 
+def note_server_failure() -> None:
+    """Count one server failure; open the circuit at API_FAILURE_THRESHOLD.
+
+    A circuit that is already open is left with the cooldown it has, so a
+    burst of failures cannot keep pushing the reopening time away.
+    """
+    global _consecutive_failures, _circuit_open_until
+    with _circuit_lock:
+        _consecutive_failures += 1
+        if _consecutive_failures >= API_FAILURE_THRESHOLD:
+            now = time.monotonic()
+            if _circuit_open_until <= now:
+                _circuit_open_until = now + API_COOLDOWN_SECONDS
+
+
+def note_success() -> None:
+    """Clear the consecutive-failure count after a request that succeeded."""
+    global _consecutive_failures
+    with _circuit_lock:
+        _consecutive_failures = 0
+
+
+def _circuit_remaining() -> float:
+    """Seconds left on an open circuit; <= 0 when it is closed."""
+    with _circuit_lock:
+        return _circuit_open_until - time.monotonic()
+
+
+def retry_after_seconds(exc) -> float | None:
+    """Seconds the server asked us to wait, from a Retry-After header.
+
+    Both header forms are accepted -- a number of seconds and an HTTP-date.
+    Returns None when there is no response, no header, an unparseable one, or
+    a date already in the past, so the caller keeps its own backoff. A
+    positive delay is floored at 1 s. It lives here, beside the breaker,
+    because every fetch path in the project needs the same reading of it.
+    """
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) or {}
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(raw)
+        except (TypeError, ValueError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if seconds <= 0:
+        return None
+    return max(1.0, seconds)
+
+
+def is_client_error(exc) -> bool:
+    """True for an HTTP 4xx, which is about the REQUEST, not the server.
+
+    A 4xx must not count towards the breaker: retrying it elsewhere or later
+    would only repeat the same bad request.
+    """
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status is not None and 400 <= status < 500
+
+
 def wait_for_gap() -> None:
     """Block until this request is allowed to start.
+
+    Waits out an open circuit first (see CIRCUIT BREAKER in the module
+    docstring), then the aggregate request-rate gap below.
 
     Reserves the next start time under a short lock and sleeps OUTSIDE it.
     The previous version slept while holding the lock, which serialised every
@@ -68,6 +162,11 @@ def wait_for_gap() -> None:
     while the aggregate rate stays exactly as configured.
     """
     global _next_slot_time
+    while True:
+        remaining = _circuit_remaining()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, _CIRCUIT_POLL_SECONDS))
     with _schedule_lock:
         now = time.monotonic()
         start_at = max(now, _next_slot_time)
@@ -84,7 +183,8 @@ def describe() -> str:
         f"[rate-limit] max_concurrent={MAX_CONCURRENT_REQUESTS} "
         f"min_interval={MIN_REQUEST_INTERVAL}s -> ceiling {rate:.2f} req/s "
         f"({rate * 60:.0f} req/min), whichever is lower against "
-        f"concurrency/server_time"
+        f"concurrency/server_time; breaker: open after {API_FAILURE_THRESHOLD} "
+        f"consecutive failures, cooldown {API_COOLDOWN_SECONDS}s"
     )
 
 

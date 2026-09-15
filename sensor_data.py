@@ -28,7 +28,10 @@ from matplotlib.ticker import MaxNLocator, AutoMinorLocator
 import numpy as np
 import pandas as pd
 
-from api_rate_limiter import acquire_slot, release_slot, wait_for_gap
+import requests
+
+from api_rate_limiter import (acquire_slot, is_client_error, note_server_failure, note_success,
+                              release_slot, retry_after_seconds, wait_for_gap)
 import api_bytes_tracker
 
 from dotenv import load_dotenv
@@ -102,22 +105,31 @@ def _fetch_with_retry(url: str, payload: str, headers: dict,
                 api_bytes_tracker.add_bytes(len(resp.content))
                 if resp.status_code == 204:
                     print(f"    [API] HTTP 204 (No Content) for {label}")
+                    note_success()
                     return {"ok": False, "empty": True}
                 if resp.status_code in (502, 503, 504):
-                    raise Exception(f"{resp.status_code} Server Error")
+                    raise requests.HTTPError(f"{resp.status_code} Server Error", response=resp)
                 if 400 <= resp.status_code < 500:
                     print(f"    [API] HTTP {resp.status_code} for {label}")
                     return {"ok": False, "error": f"HTTP {resp.status_code}"}
                 resp.raise_for_status()
+                note_success()
                 data = resp.json()
                 if not data or data == []:
                     return {"ok": False, "empty": True}
                 return data
             except Exception as e:
                 last_exc = e
+                if not is_client_error(e):
+                    note_server_failure()
                 if attempt < max_attempts - 1:
                     jitter = random.uniform(0.5, 1.5)
-                    time.sleep(sleep_time * jitter)
+                    retry_after = retry_after_seconds(e)
+                    if retry_after is not None:
+                        delay = min(max(sleep_time * jitter, retry_after), 300.0)
+                    else:
+                        delay = sleep_time * jitter
+                    time.sleep(delay)
                     sleep_time *= 2
         raise last_exc if last_exc else Exception("Unknown error")
     finally:
