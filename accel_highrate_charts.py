@@ -320,6 +320,8 @@ def _top_peak_windows(df: pd.DataFrame, n: int = 5, half_window: int = 500) -> l
 
 
 from rms_event_detection import detect_events
+from eigenfrequency_estimator import estimate_f1
+from datetime import datetime
 
 
 def _segment_events_from_df(df: pd.DataFrame) -> list:
@@ -339,6 +341,51 @@ def _segment_events_from_df(df: pd.DataFrame) -> list:
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
+
+def _bimonthly_history_path() -> Path:
+    """The bimonthly report's eigenfrequency history, where the pilot f1 is
+    exported (review of Μεθοδολογία, comments 31, 33): the bimonthly's
+    Δείκτης 4 compares its first issue against the PILOT period, and reads
+    that value from this file under the period key "pilot".
+
+    Same override as the bimonthly's own spectrogram_section._history_path:
+    SMARTBRIDGES_STATE_DIR when the GUI runs a bundled copy, else the
+    sibling project folder on disk.
+    """
+    override = os.getenv("SMARTBRIDGES_STATE_DIR", "").strip()
+    if override:
+        return Path(override) / "eigenfrequency_history.json"
+    return Path(__file__).resolve().parent.parent / "TQR" / "bimonthly-bridge-reports-main" / "eigenfrequency_history.json"
+
+
+def export_pilot_f1(code_name: str, device_id: str, axis: str, f1: float,
+                    pilot_start: str, pilot_end: str, method: str) -> None:
+    """Write one sensor's pilot-period f1 into the bimonthly history."""
+    path = _bimonthly_history_path()
+    try:
+        history = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception:  # noqa: BLE001 - a broken file is replaced, not fatal
+        history = {}
+    key = f"{code_name}|{device_id}|{axis}"
+    entry = history.get(key) or {"code_name": code_name, "device_id": device_id,
+                                 "axis": axis, "periods": {}}
+    if "periods" not in entry:
+        entry = {"code_name": code_name, "device_id": device_id, "axis": axis,
+                 "periods": ({"legacy": {"f1": entry["f1"]}} if entry.get("f1") is not None else {})}
+    entry["periods"]["pilot"] = {
+        "f1": float(f1),
+        "period": f"{pilot_start}..{pilot_end}",
+        "method": method,
+        "computed_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+    history[key] = entry
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"    f1 (pilot) = {f1:.3f} Hz exported for {code_name} -> {path.name}")
+    except OSError as exc:
+        print(f"    ! could not export the pilot f1 for {code_name}: {exc}")
+
 
 def generate_accel_highrate_charts(
     sensors: list[dict],
@@ -437,6 +484,20 @@ def generate_accel_highrate_charts(
             # [] when nothing clears its thresholds; the fallbacks always
             # return something, so the log says which one ran.
             rms_events = detect_events(df)
+            # The pilot period's f1, with the SAME estimator the bimonthly
+            # report uses (eigenfrequency_estimator, identical copy), so
+            # the bimonthly's first issue can compare against it.
+            if axis == "HPA-Z" and rms_events:
+                try:
+                    est = estimate_f1([w.rename(columns={"Time": "timestamp", "Value": "acceleration"})
+                                       for w in rms_events])
+                    if est.f1 is not None:
+                        export_pilot_f1(name.strip(), did, axis, est.f1,
+                                        pilot_start.split(" ")[0], pilot_end.split(" ")[0], est.method)
+                    else:
+                        print(f"    ! no usable (≥10 s) event for a pilot f1 on {name}")
+                except Exception as exc:  # noqa: BLE001 - never lose the chart over the export
+                    print(f"    ! pilot f1 export failed for {name}: {exc}")
             events = [] if rms_events else _segment_events_from_df(df)
             if not rms_events:
                 print("    RMS detection: no event cleared the threshold; using fallback segmentation")
