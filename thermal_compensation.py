@@ -58,12 +58,22 @@ from scipy.stats import theilslopes
 # series actually on screen means a native-rate record reaches it
 # directly.
 #
-# 4000 keeps the worst case around 8M pairs / ~500 MB and under two
-# seconds, while still being far more points than a slope estimate needs
-# -- Theil-Sen's whole appeal is that its median-of-slopes estimate is
-# stable and outlier-resistant, so a random subsample of a few thousand
-# lands essentially on the same line as the full set.
-_THEILSEN_MAX_POINTS = 4000
+# 2000 keeps the worst case around 2M pairs / ~130 MB, while still being
+# far more points than a slope estimate needs -- Theil-Sen's whole appeal
+# is that its median-of-slopes estimate is stable and outlier-resistant,
+# so a random subsample of a couple of thousand lands essentially on the
+# same line as the full set.
+#
+# Lowered from 4000 for speed: the cost is quadratic, so halving the cap
+# quarters the fit. Measured on real CRE-GIOF strain/temperature pairs,
+# 0.50 s -> 0.13 s per fit, and a bimonthly report runs 48 of them (12
+# sensors x 2 windows x the trimmed fit's own 2 passes) -- the single
+# largest block of time in a fully-cached run. The price, on those same
+# sensors, is a fitted slope that moves by 0.6-2.8%; applied to a thermal
+# correction of a few tens of με that is sub-με on the corrected series.
+# 1500 and 1000 saved little further absolute time and roughly doubled
+# that error, so 2000 is the knee.
+_THEILSEN_MAX_POINTS = 2000
 
 
 def _theilslopes_capped(y, x, max_points: int = _THEILSEN_MAX_POINTS):
