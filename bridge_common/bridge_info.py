@@ -231,10 +231,15 @@ RESENSYS_REGISTRATION_URL = PORTAL_REGISTRATION_URL
 
 
 # ---------------------------------------------------------------------------
-# Credentials: environment, then secrets/.env beside this file. Never
-# hardcode them here.
+# Credentials: environment, then the project's secrets/.env. Never
+# hardcode them here. (TER keeps its .env in from_BridgeReport_Codebase/
+# secrets and loads it into the environment itself before this import.)
 # ---------------------------------------------------------------------------
-_resensys_env = Path(__file__).parent / "secrets" / ".env"
+# This module is a copy in <project>/bridge_common; files it looks for by
+# path belong to the project, one folder up.
+_HERE = Path(__file__).resolve().parent
+PROJECT_DIR = _HERE.parent if _HERE.name == "bridge_common" else _HERE
+_resensys_env = PROJECT_DIR / "secrets" / ".env"
 
 
 def _load_env_file(path: Path) -> None:

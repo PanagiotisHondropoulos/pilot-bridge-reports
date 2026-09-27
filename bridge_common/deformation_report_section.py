@@ -29,6 +29,11 @@ import threading
 import time
 from pathlib import Path
 
+# This module is a copy in <project>/bridge_common; files it looks for by
+# path belong to the project, one folder up.
+_HERE = Path(__file__).resolve().parent
+PROJECT_DIR = _HERE.parent if _HERE.name == "bridge_common" else _HERE
+
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -93,7 +98,7 @@ class DeformationReportSection:
             with open(Path(bridges_file), 'r', encoding='utf-8-sig') as f:
                 bridge_name = f.read().strip()
         else:
-            bridges_txt = Path(__file__).parent / 'bridges.txt'
+            bridges_txt = PROJECT_DIR / 'bridges.txt'
             if bridges_txt.exists():
                 bridge_name = bridges_txt.read_text(encoding='utf-8-sig').strip()
             else:

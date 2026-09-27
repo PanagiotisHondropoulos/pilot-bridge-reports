@@ -182,10 +182,11 @@ python region_report.py --bridges bridges.txt --template template.docx
 
 ## Notes
 
-- **Shared modules are edited in `75 Software/bridge_common`, not here.** The copies in
-  this project are overwritten by `python bridge_common/sync_common.py`, which refuses to
-  overwrite a copy edited here by hand. `bridge_common/README.md` lists which modules this
-  project carries.
+- **Shared modules live in this project's `bridge_common/` folder and are edited in
+  `75 Software/bridge_common`, not here.** `python bridge_common/sync_common.py` overwrites
+  the copies, and refuses to overwrite one edited here by hand. The project's files that
+  import a shared module start with a short header that puts `bridge_common/` on the
+  import path. `75 Software/bridge_common/README.md` explains the arrangement.
 - **Strain, temperature and acceleration are fetched through the shared `resensys_v3.py`**
   (block cache, pacing, retries), the fetcher the Bimonthly project and the GUI use.
   `sensor_data._v3_response` is the one entry point; the chart modules call it too. The

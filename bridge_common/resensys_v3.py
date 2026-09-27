@@ -190,7 +190,11 @@ def _interruptible_sleep(seconds: float, step: float = 0.25) -> None:
 # returned "" for it, and Path("") is the working directory -- which is how\
 # the frozen app once wrote sixteen cache blocks flat into the Executable\
 # folder it was launched from, before the GUI had configured its cache.\
-DATA_CACHE_DIR = (os.getenv("DATA_CACHE_DIR") or "").strip() or str(Path(__file__).parent / "output" / "cache")
+# This module is a copy in <project>/bridge_common; files it looks for by
+# path belong to the project, one folder up.
+_HERE = Path(__file__).resolve().parent
+PROJECT_DIR = _HERE.parent if _HERE.name == "bridge_common" else _HERE
+DATA_CACHE_DIR = (os.getenv("DATA_CACHE_DIR") or "").strip() or str(PROJECT_DIR / "output" / "cache")
 DATA_CACHE_ENABLED = os.getenv("DATA_CACHE", "1").strip().lower() not in ("0", "false", "off", "no")
 # Separate from DATA_CACHE_ENABLED (which governs writing -- and, since
 # cache_path() returns None when it's off, reading too): this toggle alone

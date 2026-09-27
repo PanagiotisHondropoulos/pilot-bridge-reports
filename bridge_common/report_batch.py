@@ -141,6 +141,6 @@ def check_identical_copies(root) -> list[str]:
     from pathlib import Path
     here = Path(__file__).read_bytes()
     others = ["Monthly", "TQR/bimonthly-bridge-reports-main", "Pilot", "TER", "GUI_Smart_Bridges"]
-    return [p for p in others
-            if (Path(root) / p / "report_batch.py").is_file()
-            and (Path(root) / p / "report_batch.py").read_bytes() != here]
+    copies = [Path(root) / p / "bridge_common" / "report_batch.py" for p in others]
+    return [str(c.parent.parent.relative_to(root)) for c in copies
+            if c.is_file() and c.read_bytes() != here]

@@ -12,6 +12,11 @@ Usage:
 """
 from __future__ import annotations
 
+import os as _bc_os
+import sys as _bc_sys
+_BC_DIR = _bc_os.path.normpath(_bc_os.path.join(_bc_os.path.dirname(_bc_os.path.abspath(__file__)), "bridge_common"))
+if _BC_DIR not in _bc_sys.path:  # shared modules: see bridge_common/README.md
+    _bc_sys.path.insert(0, _BC_DIR)
 import argparse
 import os
 import subprocess
