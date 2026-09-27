@@ -29,6 +29,11 @@ from dotenv import load_dotenv
 
 from resensys_hosts import API_ROOT
 from utils import round_value
+try:  # the shared batch module (report_batch.py); optional so this file runs on its own
+    from report_batch import note_gave_up
+except ImportError:  # pragma: no cover
+    def note_gave_up() -> None:
+        pass
 
 # pilot-bridge-reports talks to the v3 API with verification off; keep that
 # posture here rather than silently tightening it during the merge.
@@ -114,6 +119,7 @@ def check_status(did: str, *, endpoint: str, log_label: str,
                 sleep_for *= 2
             else:
                 print(f"Error checking {log_label}: {e}")
+                note_gave_up()  # a batch run sets the bridge aside and redoes it later
                 return {"ok": False, "error": f"upstream error: {e}"}
 
     if r.status_code != 200:

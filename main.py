@@ -40,12 +40,15 @@ import pandas as pd
 
 from bridge_info import (
     build_tag_map,
+    clamp_window,
     fetch_bridge,
     fetch_site_ids,
+    installation_date,
     resensys_login,
 )
 
 from sensor_data import process_all_sensor_data
+from report_batch import run_with_deferral
 from battery_checker import check_battery
 from signal_checker import check_signal
 from strain_checker import check_strain
@@ -728,6 +731,12 @@ def generate_bridge_docx(
 
     print(f"     Found {len(all_sensors)} sensors")
 
+    # No data exist before the installation date (the first day of the pilot
+    # period), so an explicit window is truncated to it, with a warning.
+    if date_range and date_range[0] and date_range[1]:
+        date_range = clamp_window(date_range[0], date_range[1],
+                                  installation_date(all_sensors), label=code_name)
+
     # Fast-skip: bridge has no sensors → save early, no heavy processing
     if not all_sensors:
         print(f"     ! No sensors found for {code_name}, skipping data processing")
@@ -904,7 +913,9 @@ def process(excel: Path, template: Path, out_dir: Path, column: str | int,
             return
 
     print(f"Found {len(code_names)} bridges.")
-    for idx, code_name in enumerate(code_names, start=1):
+
+    def _one_bridge(job):
+        idx, code_name = job
         print(f"  -> {code_name}")
         bridge_data = None
         if dump_tags:
@@ -929,6 +940,16 @@ def process(excel: Path, template: Path, out_dir: Path, column: str | int,
             )
         except Exception as exc:
             print(f"     ! generate_bridge_docx failed for {code_name}: {exc}")
+
+    # A bridge during which the server gave up on a request (a fetcher's
+    # note_gave_up) is set aside and generated again after the others --
+    # report_batch.py, shared by every bridge-report project.
+    _done, still_unavailable, _errors = run_with_deferral(
+        list(enumerate(code_names, start=1)), _one_bridge,
+        describe=lambda job: job[1], log=lambda m: print(f"  {m}"))
+    for _idx, code_name in still_unavailable:
+        print(f"  ! {code_name}: the server was still unavailable on the last retry -- its "
+              "report is INCOMPLETE (data missing); run it again later.")
 
 
 def add_deformation_section_to_docx(

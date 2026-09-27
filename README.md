@@ -182,5 +182,40 @@ python region_report.py --bridges bridges.txt --template template.docx
 
 ## Notes
 
+- **Shared modules are edited in `75 Software/bridge_common`, not here.** The copies in
+  this project are overwritten by `python bridge_common/sync_common.py`, which refuses to
+  overwrite a copy edited here by hand. `bridge_common/README.md` lists which modules this
+  project carries.
+- **Strain, temperature and acceleration are fetched through the shared `resensys_v3.py`**
+  (block cache, pacing, retries), the fetcher the Bimonthly project and the GUI use.
+  `sensor_data._v3_response` is the one entry point; the chart modules call it too. The
+  cache is `output/cache/` here, or `DATA_CACHE_DIR`; a GUI run shares the GUI's cache.
+  Two errors of the direct requests this replaced are fixed, so reports produced after this
+  change differ from earlier ones:
+  - **Acceleration X and Y were the Z axis.** The server ignores the `Q` field, so the old
+    request (DF 33000 with `Q=HPA-X`) returned Z-axis data for every axis. Each axis now
+    uses its own DF code: 32800 for X, 32900 for Y, 33000 for Z.
+  - **Request windows were 2-3 h late.** The report period is in Greek local time, but it
+    was sent as UTC. It is now converted, which also applies to the water-level and portal
+    acceleration charts (`resensys_time.py`); those also used to drop the last day.
+  Checked against the server on 27/09/2026: for one strain gauge and one accelerometer, the
+  new path returns exactly the rows a direct request for the same local window returns.
+
+- **A server outage no longer leaves silent holes or lost reports** (`report_batch.py`,
+  byte-identical in every bridge-report project and the GUI). Every fetcher calls
+  `note_gave_up()` when it abandons a request after its last retry on a server error (not on
+  a 4xx). A bridge during which that happened is set aside, the run continues with the next,
+  and the set-aside ones are generated again afterwards, `DEFER_RETRY_ROUNDS` (2) times, each
+  after `DEFER_COOLDOWN_S` (10 min); after `DEFER_PAUSE_AFTER` (3) consecutive unavailable
+  bridges the run pauses for the cool-down. A bridge still unavailable on the last retry is
+  named in the log as INCOMPLETE. Before, this project wrote the report with the missing
+  data simply absent.
+
+- **Installation date.** A bridge's sensors were installed on the first day of its
+  pilot report period (`Pilot_Date_Start`, after the manual overrides in
+  `bridge_info.py`); there are no measurements before it. `bridge_info.installation_date()`
+  reads it and `clamp_window()` truncates any report window that starts earlier to that
+  day, printing a warning (and another when the whole window ends before it). The same
+  rule lives in the Bimonthly, TER and Monthly projects.
 - Generated reports, charts, logs, batch splits and secrets are not tracked by git (see `.gitignore`)
 - `secrets/.env` is required locally for API access (see Secrets above)

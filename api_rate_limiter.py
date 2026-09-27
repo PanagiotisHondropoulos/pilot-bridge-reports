@@ -2,6 +2,9 @@
 """
 Shared rate limiter for Resensys API requests.
 
+SHARED: edited in 75 Software/bridge_common and copied into Pilot, Bimonthly,
+TER and the GUI by bridge_common/sync_common.py. Do not edit a project copy.
+
 Call `acquire_slot()` / `wait_for_gap()` immediately before every
 requests.post(), and `release_slot()` in a finally block. Two independent
 limits apply:
@@ -22,6 +25,12 @@ owner's explicit instruction, accepting roughly double the load on Resensys.
 Set the environment variables to go back to the gentler pair:
 
     MAX_API_WORKERS=3 API_MIN_REQUEST_INTERVAL=1.0
+
+A project that needs other defaults sets these variables with
+os.environ.setdefault() BEFORE its first import of this module: TER does, to
+keep its unattended runs at one request at a time, 2 s apart. `configure()`
+changes the two limits at run time (the GUI's Settings > Pacing), and
+`describe()` prints the active settings and the throughput they imply.
 
 For parallel batch execution across processes, divide the budget: each process
 should get MAX_API_WORKERS=1 so the machine as a whole stays within the cap.
@@ -65,6 +74,32 @@ _circuit_lock = threading.Lock()
 #: Longest single sleep while waiting out an open circuit. Bounded so the
 #: wait re-reads the remaining time instead of oversleeping a short cooldown.
 _CIRCUIT_POLL_SECONDS = 1.0
+
+# Ceiling for callers' exponential retry backoff. Without a cap, a
+# doubling ladder over 10 attempts reaches a 512 s sleep and spends ~34
+# min per device/axis before giving up -- so a whole-region run against a
+# down server looks hung for hours rather than failing in reasonable
+# time. Capped, the same 10 attempts span roughly 2-3 minutes while still
+# backing off properly.
+MAX_BACKOFF_SECONDS = 30
+
+
+def configure(min_interval: float | None = None, max_workers: int | None = None) -> None:
+    """Change the two pacing limits at run time -- the GUI's Settings >
+    Pacing does this; a generator gets the same values through the
+    environment variables above, which its own import reads.
+
+    The concurrency semaphore is replaced, so call this while no request is
+    in flight (the GUI only calls it from Settings, between runs); a slot
+    acquired on the old semaphore would otherwise be released on the new one.
+    """
+    global MIN_REQUEST_INTERVAL, MAX_CONCURRENT_REQUESTS, _request_semaphore
+    global _MIN_REQUEST_INTERVAL, _MAX_CONCURRENT_REQUESTS
+    if min_interval is not None:
+        MIN_REQUEST_INTERVAL = _MIN_REQUEST_INTERVAL = max(0.0, float(min_interval))
+    if max_workers is not None:
+        MAX_CONCURRENT_REQUESTS = _MAX_CONCURRENT_REQUESTS = max(1, int(max_workers))
+        _request_semaphore = threading.Semaphore(MAX_CONCURRENT_REQUESTS)
 
 
 def acquire_slot() -> None:

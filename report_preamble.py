@@ -55,7 +55,9 @@ bimonthly and pilot reports, 11 in TER).
 from __future__ import annotations
 
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.shared import Pt
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Pt, Twips
 
 
 FRAMEWORK_TITLE = "Πλαίσιο ερμηνείας αποτελεσμάτων και ορίων παρακολούθησης"
@@ -76,6 +78,14 @@ CONTRIBUTORS = [
 ]
 
 CONTRIBUTORS_TABLE_HEADER = ("Α/Α", "Επωνυμία", "Ονοματεπώνυμο", "Ρόλος")
+
+# Column widths for that table, in twips, exactly as the reviewer of
+# TQR-ΚΡ-017-ΠΛΕ set them in Word ("New column width"): the four columns came
+# out of add_table as equal quarters (2256 twips each), which left Α/Α far too
+# wide and wrapped the longer organisation names. The reviewer's own numbers
+# are kept rather than a re-derivation of them, and they still sum to the
+# 9016 twips (15.9 cm) of usable page width.
+CONTRIBUTORS_COLUMN_WIDTHS_TWIPS = (846, 2723, 2723, 2724)
 
 FRAMEWORK_PARAGRAPHS = [
     "Το εγκατεστημένο Σύστημα Δομικής Παρακολούθησης (Structural Health "
@@ -316,10 +326,13 @@ def insert_before(doc, anchor=None, *, start_number: int = 1,
 
     table = doc.add_table(rows=1, cols=4)
     table.style = "Table Grid"
+    _fix_column_widths(table, CONTRIBUTORS_COLUMN_WIDTHS_TWIPS)
     for cell, text in zip(table.rows[0].cells, CONTRIBUTORS_TABLE_HEADER):
         _cell(cell, text, bold=True, size=body_size, font_name=font_name)
     for i, (name, person, role) in enumerate(CONTRIBUTORS, start=1):
         cells = table.add_row().cells
+        for cell, width in zip(cells, CONTRIBUTORS_COLUMN_WIDTHS_TWIPS):
+            cell.width = Twips(width)
         _cell(cells[0], str(i), size=body_size, font_name=font_name)
         _cell(cells[1], name, size=body_size, font_name=font_name)
         _cell(cells[2], person, size=body_size, font_name=font_name)
@@ -335,6 +348,21 @@ def insert_before(doc, anchor=None, *, start_number: int = 1,
             anchor.paragraph_format.page_break_before = True
 
     return blocks + [table]
+
+
+def _fix_column_widths(table, widths_twips) -> None:
+    """Pin the column widths. Word ignores a cell width unless autofit is off
+    and the width is set on every cell of the column, not just the first --
+    and rows added later inherit nothing, so this runs again after each."""
+    table.autofit = False
+    tblPr = table._tbl.tblPr
+    if tblPr.find(qn("w:tblLayout")) is None:
+        layout = OxmlElement("w:tblLayout")
+        layout.set(qn("w:type"), "fixed")
+        tblPr.append(layout)
+    for row in table.rows:
+        for cell, width in zip(row.cells, widths_twips):
+            cell.width = Twips(width)
 
 
 def _cell(cell, text, *, bold: bool = False, size: int = 10,

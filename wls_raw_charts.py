@@ -2,13 +2,18 @@
 
 Fetches Distance_Avr-S (mm) from Resensys for each waterlevel sensor and saves
 a blue line chart as {sensor_name}_wls.png in the graphs directory.
+
+SHARED: edited in 75 Software/bridge_common and copied into Pilot and
+TER/from_BridgeReport_Codebase by bridge_common/sync_common.py. Do not edit a
+project copy. TER calls _fetch_wls_data() directly, with its own report and
+reference windows in the sensor's Pilot_Date_Start/Finish keys.
 """
 from __future__ import annotations
 
 from resensys_hosts import PORTAL_BASE, PORTAL_PLOT_URL, portal_graph_referer
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import matplotlib.dates as mdates
@@ -18,6 +23,13 @@ import requests
 
 from api_rate_limiter import (acquire_slot, is_client_error, note_server_failure, note_success,
                               release_slot, wait_for_gap)
+from resensys_time import local_and_utc_range, timestamps_to_site_local
+
+try:
+    from report_batch import note_gave_up as _note_gave_up
+except ImportError:                      # a project without the batch runner
+    def _note_gave_up() -> None:
+        pass
 
 
 RESENSYS_PLOT_URL = PORTAL_PLOT_URL
@@ -34,14 +46,12 @@ def _fetch_wls_data(sensor: dict, session: requests.Session, csrftoken: str) -> 
 
     if not pilot_start or not pilot_finish:
         raise ValueError(f"Missing pilot dates for WLS sensor {sensor.get('Code_name', device_id)} (Pilot_Date_Start / Pilot_Date_Finish required)")
-    else:
-        start_dt = datetime.strptime(pilot_start, "%Y-%m-%d")
-        end_dt = datetime.strptime(pilot_finish, "%Y-%m-%d")
 
-    start_local = start_dt.strftime("%m/%d/%Y 00:00:00")
-    end_local = end_dt.strftime("%m/%d/%Y 23:59:59")
-    start_utc = (start_dt - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
-    end_utc = (end_dt - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
+    # See resensys_time: the previous inline version used a fixed -3 h
+    # (Athens summer only) and derived end_utc from the end date's midnight,
+    # ~27 h before the local end it was sent alongside. A date-only value
+    # still means the whole local day; a clock time (TER's windows) is kept.
+    start_local, end_local, start_utc, end_utc = local_and_utc_range(pilot_start, pilot_finish)
 
     form_data = {
         "username": USERNAME,
@@ -97,7 +107,8 @@ def _fetch_wls_data(sensor: dict, session: requests.Session, csrftoken: str) -> 
             print(f"    Empty data arrays for {code_name}")
             return None
 
-        timestamps = [datetime.fromtimestamp(ts) for ts in raw_x]
+        # Site-local, not machine-local -- see resensys_time.
+        timestamps = timestamps_to_site_local(raw_x)
         df = pd.DataFrame({"time": timestamps, "value": raw_y})
         print(f"    Got {len(df)} data points for {code_name}")
         return df
@@ -105,6 +116,9 @@ def _fetch_wls_data(sensor: dict, session: requests.Session, csrftoken: str) -> 
     except Exception as exc:
         if not is_client_error(exc):
             note_server_failure()
+            # One attempt, no retry: a server error here is the give-up,
+            # and the chart is missing from the report (see report_batch).
+            _note_gave_up()
         print(f"    Error fetching WLS data for {code_name}: {exc}")
         return None
 

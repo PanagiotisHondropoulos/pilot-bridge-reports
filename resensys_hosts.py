@@ -39,6 +39,15 @@ That override is for a MOVE, not for a failover. An override aimed
 somewhere other than greece*.resensys.cloud prints a warning on import
 (see _warn_if_not_greek), so the switch cannot happen silently -- which
 is the failure mode the instruction above is about.
+SHARED: edited in 75 Software/bridge_common and copied into Pilot, TER and
+the GUI by bridge_common/sync_common.py. Do not edit a project copy. The
+report generators use the env-overridable names (API_ROOT, PORTAL_*,
+BRIDGES_API_URL); the GUI also uses the fixed defaults it seeds
+credentials.json with (DEFAULT_*, the gateway and dashboard URLs) and
+server_env(), which hands its configured server to every generator.
+
+The API key is issued from the web portal under Tools -> Admin Console ->
+API Keys, and belongs in credentials.json or secrets/.env -- never here.
 """
 from __future__ import annotations
 
@@ -97,3 +106,102 @@ def portal_graph_referer(site_id: str) -> str:
     """The Referer header plot_if_active/getSiteName expect, which embeds
     the site id being graphed."""
     return f"{PORTAL_BASE}/graph/{site_id}/"
+
+
+# ---------------------------------------------------------------------------
+# Fixed defaults for the GUI (credentials.json is seeded from these, and a
+# credentials dict lacking a key falls back to them). Not env-overridable:
+# the GUI's live values are in credentials.json.
+# ---------------------------------------------------------------------------
+SERVER_IP = "134.149.35.202"
+
+DEFAULT_RESENSYS_HOST = "greece.resensys.cloud"
+
+# The regional API for this deployment, and the host this account is
+# meant to use long-term.
+REGIONAL_API_ROOT = "https://greece-api.resensys.cloud/api/v3"
+
+# This deployment's own API is what we target, and the ONLY server any of
+# this code talks to. By instruction: "in all report files, always use
+# the greek server ... do not switch to the other server when problems
+# occur."
+#
+# It is not reliably healthy -- greece-api's /data_acquire has returned a
+# server-side "UnboundLocalError: cannot access local variable 'conn'"
+# HTTP 500 (reproducing 2026-09-09 for every device and DF tried). The
+# answer to that is to report the failure and take it up with Resensys,
+# NOT to read the data from somewhere else: a block served by another
+# deployment produces a report built on the wrong server's data with
+# nothing in the document saying so, and it hides exactly the outages
+# that need chasing.
+#
+# credentials.json's API_ROOT is the live value; this constant seeds a
+# fresh install and is the fallback for a credentials dict lacking the key.
+DEFAULT_API_ROOT = REGIONAL_API_ROOT
+
+# The other host that answers the same v3 API. Recorded for reference
+# only -- it is NOT wired in as a fallback, and must not be. resensys_v3's
+# ALT_API_ROOTS is left empty by every caller (_configure_shared_fetch in
+# main.py here, and resensys_v3's own auto-configure in the report
+# projects), which is what makes this single-host behaviour.
+GENERIC_API_ROOT = "https://api.resensys.cloud/api/v3"
+
+# Reassigns a device's SID. Recorded for completeness -- nothing in this
+# app calls it, and it mutates server-side configuration, so it should be
+# driven deliberately rather than wired into a pipeline. Kept on the
+# REGIONAL root: it's an admin action against this deployment's own
+# server, unrelated to which host currently serves data_acquire.
+CHANGE_SID_URL = f"{REGIONAL_API_ROOT}/change_sid"
+
+# Additional services on the same host. No fetch path uses them yet, but
+# they are seeded into credentials.json and shown in Settings ▸ Edit
+# Credentials… so the whole deployment is visible and editable in one
+# place instead of living only in this file's docstring.
+API_GATEWAY_URL = f"http://{DEFAULT_RESENSYS_HOST}:5002"
+API_GATEWAY_URL_BY_IP = f"http://{SERVER_IP}:5002"
+ALGORITHMS_DASHBOARD_URL = f"http://{DEFAULT_RESENSYS_HOST}:8501"
+WEB_PORTAL_URL = f"https://{DEFAULT_RESENSYS_HOST}"
+SSH_PORT = "22"
+
+
+def server_env(creds: dict | None = None) -> dict[str, str]:
+    """The server settings every report generator should run with, as
+    environment variables.
+
+    Run from the GUI, all three report kinds must talk to the SAME server
+    as the GUI itself -- the deployment is configured in one place
+    (Settings ▸ Edit Credentials…, stored in credentials.json) and a
+    report that quietly used a different host than the app that launched
+    it would be indefensible. Each report adapter applies this to the
+    environment before importing its generator, so the setting reaches
+    all of them without four copies of the resolution logic.
+
+    The projects disagree about the NAMES, which is why each value is
+    exported twice:
+
+        v3 API root   RESENSYS_API_V3_URL   (Bimonthly/TQR)
+                      RESENSYS_API_ROOT     (Pilot, TER)
+        portal host   RESENSYS_HOST         (Bimonthly/TQR)
+                      RESENSYS_PORTAL_HOST  (Pilot, TER)
+        bridges API   BRIDGES_API_HOST      (all)
+
+    Values come from the GUI's credentials, falling back to this module's
+    Greek defaults, so a blank or missing key cannot silently send a
+    report somewhere else. Nothing here can select a non-Greek host by
+    itself: that would take someone editing credentials.json, and the
+    generators' own resensys_hosts prints a warning when an override
+    leaves the Greek deployment.
+    """
+    creds = creds or {}
+    api_root = (creds.get("API_ROOT") or "").strip() or DEFAULT_API_ROOT
+    portal = (creds.get("RESENSYS_HOST") or "").strip() or DEFAULT_RESENSYS_HOST
+    bridges = (creds.get("BRIDGES_API_HOST") or "").strip()
+    env = {
+        "RESENSYS_API_V3_URL": api_root,
+        "RESENSYS_API_ROOT": api_root,
+        "RESENSYS_HOST": portal,
+        "RESENSYS_PORTAL_HOST": portal,
+    }
+    if bridges:
+        env["BRIDGES_API_HOST"] = bridges
+    return env

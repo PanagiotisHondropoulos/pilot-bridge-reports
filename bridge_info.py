@@ -1,22 +1,52 @@
 """
 Bridge info fetching and tag-map building.
 
-Encapsulates all API calls (bridge API + Resensys) and the logic
+SHARED: edited in 75 Software/bridge_common and copied into Pilot and TER/from_BridgeReport_Codebase by bridge_common/sync_common.py. Do not edit a project copy.
+
+Encapsulates all API calls (bridge API + Resensys portal) and the logic
 that flattens an API response into a {TAG: value} dictionary for
 docx placeholder replacement.
+
+Credentials
+    The Resensys portal login is read from the environment variables
+    RESENSYS_USERNAME and RESENSYS_PASSWORD. A `secrets/.env` file beside
+    this module is loaded first (python-dotenv when installed, else a
+    minimal KEY=VALUE reader); a variable already set in the environment
+    (e.g. by the GUI) wins over the file. No credential lives in this source.
+
+Hosts
+    Only the Greek Resensys deployment, via resensys_hosts. There is no
+    fallback to any other host: when the Greek portal fails, login fails.
+
+Pacing
+    Every request to the Resensys portal (login page, login POST,
+    getSiteName) goes through the shared api_rate_limiter: a concurrency
+    slot, the aggregate request gap and the circuit breaker. A login costs
+    two paced requests. The bridges API (not a Resensys host) is not paced.
 """
 
 from __future__ import annotations
 
-from resensys_hosts import BRIDGES_API_URL, PORTAL_LOGIN_URL, PORTAL_REGISTRATION_URL, PORTAL_SITENAME_URL, portal_graph_referer
-
 import json
 import os
+import random
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict
 
 import requests
+
+from resensys_hosts import (API_ROOT, BRIDGES_API_URL, PORTAL_LOGIN_URL,  # noqa: F401 (API_ROOT re-exported)
+                            PORTAL_REGISTRATION_URL, PORTAL_SITENAME_URL,
+                            portal_graph_referer)
+import api_rate_limiter as _rate
+
+try:  # the shared batch module (report_batch.py); optional so this file runs on its own
+    from report_batch import note_gave_up
+except ImportError:  # pragma: no cover
+    def note_gave_up() -> None:
+        pass
 
 try:
     from pyproj import Transformer as _ProjTransformer
@@ -133,6 +163,54 @@ def _apply_pilot_date_overrides(data: Dict[str, Any], code_name: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Installation date
+# ---------------------------------------------------------------------------
+#: A bridge's sensors were installed on the first day of its pilot report
+#: period -- Pilot_Date_Start, after the manual overrides above. There are
+#: no measurements before that day, so no report window may begin earlier:
+#: clamp_window() truncates a start date that does, and warns. The same
+#: rule, under the same names, lives in the Bimonthly (report_dates.py),
+#: TER (ter_report.py) and Monthly (pull_bridge_info.py) projects.
+INSTALLATION_DATE_FIELD = "Pilot_Date_Start"
+
+
+def installation_date(sensors: list[dict], code_name: str | None = None) -> str:
+    """'YYYY-MM-DD' of the first non-empty Pilot_Date_Start across
+    `sensors`, or '' when none states one.
+
+    With `code_name` (TER's call form), a manual pilot-date override for
+    that bridge wins, so sensors that did not pass through fetch_bridge()
+    still get the corrected date."""
+    if code_name and code_name in _MANUAL_PILOT_DATE_OVERRIDES:
+        return _MANUAL_PILOT_DATE_OVERRIDES[code_name][0]
+    for sensor in sensors:
+        value = str(sensor.get(INSTALLATION_DATE_FIELD) or "")[:10]
+        if value:
+            return value
+    return ""
+
+
+def clamp_window(start: str, end: str, installed: str, label: str = "",
+                 warn=print) -> tuple[str, str]:
+    """Truncate a 'YYYY-MM-DD' window so it begins no earlier than
+    `installed`, warning (through `warn`) when it did. Also warns when the
+    whole window ends on or before the installation date, since it can hold
+    no data at all. A blank `start` or `installed` leaves the window as it
+    is."""
+    if not (start and installed):
+        return start, end
+    where = f"{label}: " if label else ""
+    if end and end[:10] <= installed:
+        warn(f"     ! {where}window {start[:10]} -> {end[:10]} ends before the installation "
+             f"date {installed} (first day of the pilot period) -- there are no data")
+    if start[:10] < installed:
+        warn(f"     ! {where}start {start[:10]} is before the installation date {installed} "
+             f"(first day of the pilot period) -- truncated to {installed}")
+        return installed, end
+    return start, end
+
+
+# ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 API_URL = BRIDGES_API_URL
@@ -151,28 +229,111 @@ KNOWN_REGION_CODES = {
 RESENSYS_LOGIN_URL = PORTAL_LOGIN_URL
 RESENSYS_REGISTRATION_URL = PORTAL_REGISTRATION_URL
 
-# Credentials come from secrets/.env (never hardcode them)
+
+# ---------------------------------------------------------------------------
+# Credentials: environment, then secrets/.env beside this file. Never
+# hardcode them here.
+# ---------------------------------------------------------------------------
 _resensys_env = Path(__file__).parent / "secrets" / ".env"
-if _resensys_env.exists():
+
+
+def _load_env_file(path: Path) -> None:
+    """Load KEY=VALUE lines from `path` without overriding the environment."""
+    if not path.exists():
+        return
     try:
         from dotenv import load_dotenv
-        load_dotenv(_resensys_env)
+        load_dotenv(path)
+        return
     except ImportError:
         pass
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            os.environ.setdefault(key, value)
 
+
+_load_env_file(_resensys_env)
+
+#: Read at import time for callers that inspect them; resensys_login() and
+#: get_site_name() re-resolve at call time (see _credentials), so an
+#: environment set, or a module attribute patched, after import is honoured.
 RESENSYS_USERNAME = os.getenv("RESENSYS_USERNAME", "")
 RESENSYS_PASSWORD = os.getenv("RESENSYS_PASSWORD", "")
+
+
+def _credentials(username: str | None = None,
+                 password: str | None = None) -> tuple[str, str]:
+    """Explicit argument, else this module's attribute, else the environment."""
+    if username is None:
+        username = RESENSYS_USERNAME or os.getenv("RESENSYS_USERNAME", "")
+    if password is None:
+        password = RESENSYS_PASSWORD or os.getenv("RESENSYS_PASSWORD", "")
+    return username, password
+
+
+# ---------------------------------------------------------------------------
+# Paced portal requests
+# ---------------------------------------------------------------------------
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
+
+
+def _quiet_insecure_warnings() -> None:
+    try:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:  # pragma: no cover
+        pass
+
+
+def _portal_request(session: requests.Session, method: str, url: str,
+                    **kwargs: Any) -> requests.Response:
+    """One Resensys portal request under the shared limiter (slot, gap,
+    circuit breaker). verify=False: the portal's certificate chain does
+    not validate from every client machine."""
+    kwargs.setdefault("verify", False)
+    _rate.acquire_slot()
+    try:
+        _rate.wait_for_gap()
+        return session.request(method, url, **kwargs)
+    finally:
+        _rate.release_slot()
 
 
 # ---------------------------------------------------------------------------
 # Data fetching
 # ---------------------------------------------------------------------------
+def _strip_region_prefix(code_name: str) -> str | None:
+    """'ΔΜΑ_ΒΕΘ15α_Γ002' -> 'ΒΕΘ15α_Γ002' when the prefix is a known region
+    code, else None."""
+    parts = code_name.split("_")
+    if len(parts) >= 2 and parts[0] in KNOWN_REGION_CODES:
+        return "_".join(parts[1:])
+    return None
+
+
 def fetch_bridge(code_name: str, timeout: int = 30) -> Dict[str, Any]:
     """Call the bridge API and return parsed JSON.
 
     If the API returns 404 and the code_name starts with a known region
     code prefix (e.g. "ΔΜΑ_ΒΕΘ15α_Γ002"), retry without the prefix
-    (e.g. "ΒΕΘ15α_Γ002") since some bridges are stored that way.
+    (e.g. "ΒΕΘ15α_Γ002") since some bridges are stored that way. The
+    fallback is accepted only when its payload holds at least one region
+    and every region carries the requested region code.
 
     Applies MANUAL_MONTHLY_DATE_OVERRIDES to sensor Monthly_1_Date_Start
     and MANUAL_PILOT_DATE_OVERRIDES to Pilot_Date_Start / Pilot_Date_Finish
@@ -181,19 +342,19 @@ def fetch_bridge(code_name: str, timeout: int = 30) -> Dict[str, Any]:
     resp = requests.get(API_URL, params={"code_name": code_name}, timeout=timeout)
 
     if resp.status_code == 404:
-        parts = code_name.split("_")
-        if len(parts) >= 2 and parts[0] in KNOWN_REGION_CODES:
-            fallback_name = "_".join(parts[1:])
+        fallback_name = _strip_region_prefix(code_name)
+        if fallback_name:
+            region_code = code_name.split("_")[0]
             print(f"     ! 404 for {code_name} - retrying without region prefix: {fallback_name}")
             fallback_resp = requests.get(API_URL, params={"code_name": fallback_name}, timeout=timeout)
             if fallback_resp.status_code == 200:
                 data_fb = fallback_resp.json()
-                region_ok = all(
-                    region.get("region_code") == parts[0]
-                    for region in data_fb.get("regions", [])
+                regions = data_fb.get("regions", []) if isinstance(data_fb, dict) else []
+                region_ok = bool(regions) and all(
+                    region.get("region_code") == region_code for region in regions
                 )
                 if region_ok:
-                    print(f"     [OK] fallback matched region {parts[0]} for {code_name}")
+                    print(f"     [OK] fallback matched region {region_code} for {code_name}")
                     resp = fallback_resp
 
     resp.raise_for_status()
@@ -211,81 +372,110 @@ def fetch_site_ids(code_name: str, timeout: int = 30) -> list[str]:
 
 
 def resensys_login(
-    username: str = RESENSYS_USERNAME,
-    password: str = RESENSYS_PASSWORD,
+    username: str | None = None,
+    password: str | None = None,
     timeout: int = 30,
     max_attempts: int = 3,
 ) -> tuple[requests.Session, str]:
-    """Full login to Resensys: GET login page for CSRF, POST credentials, return (session, csrftoken)."""
-    import time
-    import random
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    
-    last_exc: Exception | None = None
-    
-    for attempt in range(max_attempts):
+    """Full login to Resensys: GET login page for CSRF, POST credentials,
+    return (session, csrftoken).
+
+    `username` / `password` default to RESENSYS_USERNAME / RESENSYS_PASSWORD
+    from the environment or secrets/.env. Missing credentials raise
+    RuntimeError before any request is made.
+
+    Retries a server failure (5xx, timeout, dropped connection) up to
+    `max_attempts` times with jittered exponential back-off (or the
+    server's Retry-After), capped at api_rate_limiter.MAX_BACKOFF_SECONDS.
+    A 4xx is raised at once: it is about the request, not the server.
+    note_gave_up() is called exactly once, when the last attempt fails on
+    a server error.
+    """
+    username, password = _credentials(username, password)
+    if not username or not password:
+        raise RuntimeError(
+            "Resensys portal credentials are not set: define RESENSYS_USERNAME and "
+            f"RESENSYS_PASSWORD in the environment or in {_resensys_env}"
+        )
+    _quiet_insecure_warnings()
+    max_attempts = max(1, int(max_attempts))
+
+    for attempt in range(1, max_attempts + 1):
         try:
             session = requests.Session()
-            session.headers.update({
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
-            })
+            session.headers.update({"User-Agent": _BROWSER_UA})
             # Step 1: follow the 301 redirect to get csrftoken cookie
-            r0 = session.get(RESENSYS_LOGIN_URL, timeout=timeout, verify=False, allow_redirects=True)
+            r0 = _portal_request(session, "GET", RESENSYS_LOGIN_URL,
+                                 timeout=timeout, allow_redirects=True)
+            r0.raise_for_status()
             csrftoken_cookie = session.cookies.get("csrftoken", "")
             # Extract csrfmiddlewaretoken from form HTML (different from cookie value)
-            import re as _re
-            m = _re.search(r'name="csrfmiddlewaretoken"\s+value="([^"]+)"', r0.text)
+            m = re.search(r'name="csrfmiddlewaretoken"\s+value="([^"]+)"', r0.text)
             csrf_form_token = m.group(1) if m else csrftoken_cookie
             # Step 2: POST to /login/ using form token
-            login_post_url = PORTAL_LOGIN_URL + "/"
-            r1 = session.post(
-                login_post_url,
-                data={"username": username, "password": password, "csrfmiddlewaretoken": csrf_form_token, "next": "/"},
+            login_post_url = f"{PORTAL_LOGIN_URL}/"
+            r1 = _portal_request(
+                session, "POST", login_post_url,
+                data={"username": username, "password": password,
+                      "csrfmiddlewaretoken": csrf_form_token, "next": "/"},
                 headers={"X-CSRFToken": csrf_form_token, "Referer": RESENSYS_LOGIN_URL},
                 timeout=timeout,
-                verify=False,
                 allow_redirects=True,
             )
             r1.raise_for_status()
+            _rate.note_success()
             print(f"     [debug] login response status: {r1.status_code}")
-            print(f"     [debug] login cookies: {dict(session.cookies)}")
+            # Cookie NAMES only: the values are session secrets.
+            print(f"     [debug] login cookies: {sorted(session.cookies.keys())}")
             csrftoken = session.cookies.get("csrftoken", csrf_form_token)
             return session, csrftoken
         except Exception as e:
-            last_exc = e
-            if attempt < max_attempts - 1:
-                sleep_time = 2 ** attempt
-                jitter = random.uniform(0.5, 1.5)
-                actual_sleep = sleep_time * jitter
-                print(f"     [debug] login attempt {attempt + 1}/{max_attempts} failed: {e}, retrying in {actual_sleep:.1f}s...")
-                time.sleep(actual_sleep)
+            if _rate.is_client_error(e):
+                print(f"     [debug] login rejected (client error, not retried): {e}")
+                raise
+            _rate.note_server_failure()
+            if attempt < max_attempts:
+                delay = _rate.retry_after_seconds(e)
+                if delay is None:
+                    delay = (2 ** (attempt - 1)) * random.uniform(0.5, 1.5)
+                delay = min(delay, _rate.MAX_BACKOFF_SECONDS)
+                print(f"     [debug] login attempt {attempt}/{max_attempts} failed: {e}, "
+                      f"retrying in {delay:.1f}s...")
+                time.sleep(delay)
             else:
                 print(f"     [debug] login POST exception: {e}")
+                note_gave_up()  # the portal could not be reached: a batch run retries the bridge later
                 raise
+    raise RuntimeError("resensys_login: no attempt made")  # pragma: no cover
 
 
 def get_site_name(
     session: requests.Session,
     csrftoken: str,
     site_id: str,
-    username: str = RESENSYS_USERNAME,
+    username: str | None = None,
     timeout: int = 30,
 ) -> Dict[str, Any]:
     """POST to Resensys ajax/getSiteName/ and return parsed JSON."""
-    url = PORTAL_SITENAME_URL
-    r = session.post(
-        url,
-        data={"username": username, "SID": site_id},
-        headers={
-            "X-CSRFToken": csrftoken,
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": portal_graph_referer(site_id),
-        },
-        timeout=timeout,
-        verify=False,
-    )
-    r.raise_for_status()
+    username, _ = _credentials(username, "")
+    _quiet_insecure_warnings()
+    try:
+        r = _portal_request(
+            session, "POST", PORTAL_SITENAME_URL,
+            data={"username": username, "SID": site_id},
+            headers={
+                "X-CSRFToken": csrftoken,
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": portal_graph_referer(site_id),
+            },
+            timeout=timeout,
+        )
+        r.raise_for_status()
+    except Exception as e:
+        if not _rate.is_client_error(e):
+            _rate.note_server_failure()
+        raise
+    _rate.note_success()
     if not r.text:
         return {}
     return r.json()
@@ -313,7 +503,47 @@ def _clean_description(text: str) -> str:
     return text.strip()
 
 
-def build_tag_map(data: Dict[str, Any]) -> Dict[str, str]:
+def _bridge_codes(bridge: Dict[str, Any]) -> set[str]:
+    """Every identifier a bridge entry may be named by, upper-cased."""
+    info = bridge.get("bridge_info") or {}
+    codes = set()
+    for value in (bridge.get("code_name"), info.get("code_name"), info.get("Code_name"),
+                  bridge.get("location")):
+        if value:
+            codes.add(str(value).strip().upper())
+    return codes
+
+
+def _select_bridge(data: Dict[str, Any], code_name: str | None) -> Dict[str, Any] | None:
+    """The bridge entry of a regions->bridges payload to flatten.
+
+    No `code_name`: the first bridge (the historical behaviour). With one:
+    the bridge whose code matches it, with or without a known region
+    prefix. When nothing matches, a payload holding a single bridge still
+    yields it (the API was queried by that name); a multi-bridge payload
+    yields None rather than some other structure's data.
+    """
+    bridges = [b for region in data.get("regions", []) or []
+               for b in (region.get("bridges", []) or []) if isinstance(b, dict)]
+    if not bridges:
+        return None
+    if not code_name:
+        return bridges[0]
+    wanted = {code_name.strip().upper()}
+    stripped = _strip_region_prefix(code_name.strip())
+    if stripped:
+        wanted.add(stripped.upper())
+    for bridge in bridges:
+        if _bridge_codes(bridge) & wanted:
+            return bridge
+    if len(bridges) == 1:
+        return bridges[0]
+    print(f"     ! build_tag_map: no bridge named {code_name} among {len(bridges)} in the "
+          f"payload -- bridge tags left empty")
+    return None
+
+
+def build_tag_map(data: Dict[str, Any], code_name: str | None = None) -> Dict[str, str]:
     """Flatten the API response into a flat {UPPERCASE_TAG: str} mapping.
 
     Rules:
@@ -321,26 +551,24 @@ def build_tag_map(data: Dict[str, Any]) -> Dict[str, str]:
       - `bridge_info` keys exposed both as {KEY} and {BRIDGE_INFO_KEY}
       - Nested dicts flattened with `_` separator
       - Lists stored as JSON under their key (available for custom use)
+
+    Args:
+        data: API response JSON.
+        code_name: Optional bridge code_name to select from a multi-bridge
+            response. If omitted, the first bridge is used (backward
+            compatible with the one-argument call form).
     """
     tags: Dict[str, str] = {}
 
     # Handle new API structure: regions->bridges->bridge_info
-    # Extract bridge_info from nested structure if present
-    if "regions" in data and not "bridge_info" in data:
-        for region in data.get("regions", []):
-            for bridge in region.get("bridges", []):
-                if "bridge_info" in bridge and bridge["bridge_info"] is not None:
-                    # Flatten bridge_info into data for processing
-                    data = {**data, **bridge}
-                    break
-                else:
-                    # If bridge_info is null, use bridge-level fields
-                    data = {**data, **bridge}
-                    # Map location to BRIDGE_INFO_NAME for compatibility
-                    if "location" in bridge:
-                        data["BRIDGE_INFO_NAME"] = bridge["location"]
-                break
-            break  # Only process first bridge
+    # Extract the selected bridge from the nested structure if present
+    if "regions" in data and "bridge_info" not in data:
+        bridge = _select_bridge(data, code_name)
+        if bridge is not None:
+            data = {**data, **bridge}
+            if bridge.get("bridge_info") is None and "location" in bridge:
+                # bridge_info is null: map location to BRIDGE_INFO_NAME for compatibility
+                data["BRIDGE_INFO_NAME"] = bridge["location"]
 
     def add(key: str, value: Any) -> None:
         val = _stringify(value)
