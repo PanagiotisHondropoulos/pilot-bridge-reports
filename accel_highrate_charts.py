@@ -30,6 +30,11 @@ import urllib3
 import requests
 from matplotlib.ticker import AutoMinorLocator, FuncFormatter, MaxNLocator
 from dotenv import load_dotenv
+try:  # the shared batch module (report_batch.py); optional so this file runs on its own
+    from report_batch import note_gave_up
+except ImportError:  # pragma: no cover
+    def note_gave_up() -> None:
+        pass
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -65,88 +70,11 @@ _hpa_session.verify = False
 
 def _fetch_hpa_data(sid: str, did: str, t_start: str, t_end: str, axis: str = "HPA-Z",
                     max_attempts: int = 3) -> dict:
-    """Fetch HPA acceleration data via Resensys REST API for the given axis.
-    Retries only on server errors (5xx) and network failures with exponential backoff.
-    Does NOT retry on HTTP 204, client errors (4xx), or empty responses.
-    """
-    import time
-    import random
-
-    url = f"{RESENSYS_API_ROOT}/data_acquire"
-    payload = json.dumps({
-        "SID": sid,
-        "DID": did,
-        "DF": "33000",
-        "Q": axis,
-        "U": "mg",
-        "T_start": t_start,
-        "T_end": t_end,
-        "Sample_int": "H1",
-    })
-    headers = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
-
-    sleep_time = 1
-    last_exc: Exception | None = None
-    acquire_slot()
-    try:
-        for attempt in range(max_attempts):
-            try:
-                wait_for_gap()
-                resp = _hpa_session.post(url, headers=headers, data=payload, timeout=120, verify=False)
-                api_bytes_tracker.add_bytes(len(resp.content))
-
-                if resp.status_code == 204:
-                    print(f"    ! {axis}: HTTP 204 (no data) — skipping retries")
-                    note_success()
-                    return {"ok": False, "empty": True}
-
-                if resp.status_code in (502, 503, 504):
-                    raise requests.HTTPError(f"{resp.status_code} Server Error", response=resp)
-
-                if resp.status_code >= 400 and resp.status_code < 500:
-                    print(f"    ! {axis}: client error {resp.status_code} (not retryable)")
-                    return {"ok": False, "error": f"HTTP {resp.status_code}"}
-
-                resp.raise_for_status()
-                note_success()
-                data = resp.json()
-                if not data or data == []:
-                    print(f"    ! {axis}: empty response — skipping retries")
-                    return {"ok": False, "empty": True}
-                return data
-
-            except requests.HTTPError as exc:
-                if exc.response is not None and exc.response.status_code < 500:
-                    print(f"    ! {axis} client error (not retryable): {exc}")
-                    return {"ok": False, "error": str(exc)}
-                last_exc = exc
-                note_server_failure()
-                print(f"    ! {axis} attempt {attempt + 1}/{max_attempts} failed: {exc}")
-                if attempt < max_attempts - 1:
-                    jitter = random.uniform(0.5, 1.5)
-                    retry_after = retry_after_seconds(exc)
-                    if retry_after is not None:
-                        actual_sleep = min(max(sleep_time * jitter, retry_after), 300.0)
-                    else:
-                        actual_sleep = sleep_time * jitter
-                    print(f"    ! {axis} retrying in {actual_sleep:.1f} seconds...")
-                    time.sleep(actual_sleep)
-                    sleep_time *= 2
-            except Exception as exc:
-                last_exc = exc
-                if not is_client_error(exc):
-                    note_server_failure()
-                print(f"    ! {axis} attempt {attempt + 1}/{max_attempts} failed: {exc}")
-                if attempt < max_attempts - 1:
-                    jitter = random.uniform(0.5, 1.5)
-                    actual_sleep = sleep_time * jitter
-                    print(f"    ! {axis} retrying in {actual_sleep:.1f} seconds...")
-                    time.sleep(actual_sleep)
-                    sleep_time *= 2
-        print(f"    ! {axis} giving up after {max_attempts} attempts")
-        raise last_exc if last_exc else Exception("Unknown error")
-    finally:
-        release_slot()
+    """One acceleration axis, through the shared fetcher -- see
+    sensor_data._v3_response. max_attempts is kept for callers; the
+    shared fetcher has its own retry budget."""
+    import sensor_data
+    return sensor_data._fetch_hpa_data(sid, did, t_start, t_end, axis=axis)
 
 
 def _parse_to_df(resp: dict) -> pd.DataFrame | None:

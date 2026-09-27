@@ -30,6 +30,11 @@ import pandas as pd
 import urllib3
 import requests
 from dotenv import load_dotenv
+try:  # the shared batch module (report_batch.py); optional so this file runs on its own
+    from report_batch import note_gave_up
+except ImportError:  # pragma: no cover
+    def note_gave_up() -> None:
+        pass
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -209,6 +214,7 @@ def _fetch_with_retry(url: str, payload: str, headers: dict,
                     print(f"    ! {label} retrying in {actual_sleep:.1f} seconds...")
                     time.sleep(actual_sleep)
                     sleep_time *= 2
+        note_gave_up()  # a batch run sets the bridge aside and redoes it later
         print(f"    ! {label} giving up after {max_attempts} attempts")
         raise last_exc if last_exc else Exception("Unknown error")
     finally:
@@ -216,34 +222,15 @@ def _fetch_with_retry(url: str, payload: str, headers: dict,
 
 
 def _fetch_strain_data(sid: str, did: str, t_start: str, t_end: str) -> dict:
-    """Fetch raw strain data via Resensys REST API."""
-    url = f"{RESENSYS_API_ROOT}/data_acquire"
-    payload = json.dumps({
-        "SID": sid,
-        "DID": did,
-        "DF": "32000",
-        "U": "µε",
-        "T_start": t_start,
-        "T_end": t_end,
-        "Sample_int": "H1",
-    })
-    headers = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
-    return _fetch_with_retry(url, payload, headers, label="strain")
+    """Raw strain, through the shared fetcher -- see sensor_data._v3_response."""
+    import sensor_data
+    return sensor_data._fetch_strain_data(sid, did, t_start, t_end)
 
 
 def _fetch_temperature_data(sid: str, did: str, t_start: str, t_end: str) -> dict:
-    """Fetch internal temperature data via Resensys REST API (Fahrenheit to match original)."""
-    url = f"{RESENSYS_API_ROOT}/data_acquire"
-    payload = json.dumps({
-        "SID": sid,
-        "DID": did,
-        "DF": "3002",
-        "U": "C",
-        "T_start": t_start,
-        "T_end": t_end,
-    })
-    headers = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
-    return _fetch_with_retry(url, payload, headers, label="temperature")
+    """Internal temperature, through the shared fetcher -- see sensor_data._v3_response."""
+    import sensor_data
+    return sensor_data._fetch_temperature_data(sid, did, t_start, t_end)
 
 
 # ---------------------------------------------------------------------------

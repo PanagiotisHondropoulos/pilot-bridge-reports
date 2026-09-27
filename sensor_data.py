@@ -43,6 +43,11 @@ API_KEY = os.getenv("API_KEY")
 RESENSYS_API_ROOT = API_ROOT
 
 from temp_utils import detect_and_convert_celsius, response_value_field
+try:  # the shared batch module (report_batch.py); optional so this file runs on its own
+    from report_batch import note_gave_up
+except ImportError:  # pragma: no cover
+    def note_gave_up() -> None:
+        pass
 
 # ---------------------------------------------------------------------------
 # Shared HTTP session
@@ -131,45 +136,45 @@ def _fetch_with_retry(url: str, payload: str, headers: dict,
                         delay = sleep_time * jitter
                     time.sleep(delay)
                     sleep_time *= 2
+        if last_exc is None or not is_client_error(last_exc):
+            note_gave_up()  # a batch run sets the bridge aside and redoes it later
         raise last_exc if last_exc else Exception("Unknown error")
     finally:
         release_slot()
 
 
+def _v3_response(sid: str, did: str, df_code: str, t_start: str, t_end: str,
+                 downsample: str | None = None) -> dict:
+    """One /data_acquire series, through the shared fetcher (resensys_v3).
+
+    Block cache, pacing, retries and give-up accounting are resensys_v3's,
+    the same code the Bimonthly project and the GUI fetch with. The reply
+    keeps the raw API's shape, so the parsers below are unchanged.
+    t_start/t_end are SITE-LOCAL (Europe/Athens), as the report period is
+    written; the direct request this replaced sent them as UTC and so
+    asked for a window 2-3 h late.
+    """
+    _raise_if_cancelled()
+    import resensys_v3
+    if not resensys_v3.API_KEY:
+        resensys_v3.configure(api_key=os.getenv("API_KEY") or API_KEY or "",
+                              api_root=RESENSYS_API_ROOT, alt_api_roots=[])
+    return resensys_v3.fetch_response(sid, did, df_code, t_start, t_end,
+                                      downsample=downsample)
+
+
 def _fetch_strain_data(sid: str, did: str, t_start: str, t_end: str) -> dict:
-    import json
-    url = f"{RESENSYS_API_ROOT}/data_acquire"
-    payload = json.dumps({
-        "SID": sid, "DID": did, "DF": "32000", "U": "\u00b5\u03b5",
-        "T_start": t_start, "T_end": t_end, "Sample_int": "H1",
-    })
-    return _fetch_with_retry(url, payload,
-                             {"X-API-Key": API_KEY, "Content-Type": "application/json"},
-                             label="strain")
+    return _v3_response(sid, did, "32000", t_start, t_end, "H1")
 
 
 def _fetch_temperature_data(sid: str, did: str, t_start: str, t_end: str) -> dict:
-    import json
-    url = f"{RESENSYS_API_ROOT}/data_acquire"
-    payload = json.dumps({
-        "SID": sid, "DID": did, "DF": "3002", "U": "C",
-        "T_start": t_start, "T_end": t_end,
-    })
-    return _fetch_with_retry(url, payload,
-                             {"X-API-Key": API_KEY, "Content-Type": "application/json"},
-                             label="temperature")
+    return _v3_response(sid, did, "3002", t_start, t_end)
 
 
 def _fetch_hpa_data(sid: str, did: str, t_start: str, t_end: str, axis: str = "HPA-Z") -> dict:
-    import json
-    url = f"{RESENSYS_API_ROOT}/data_acquire"
-    payload = json.dumps({
-        "SID": sid, "DID": did, "DF": "33000", "Q": axis, "U": "mg",
-        "T_start": t_start, "T_end": t_end, "Sample_int": "H1",
-    })
-    return _fetch_with_retry(url, payload,
-                             {"X-API-Key": API_KEY, "Content-Type": "application/json"},
-                             label=axis)
+    # Each axis by its own DF code: the server ignores "Q", so the former
+    # DF 33000 + Q request returned the Z axis for X and Y too.
+    return _v3_response(sid, did, axis, t_start, t_end, "H1")
 
 
 # ---------------------------------------------------------------------------
