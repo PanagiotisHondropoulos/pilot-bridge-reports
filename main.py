@@ -68,6 +68,18 @@ PLACEHOLDER_RE = re.compile(r"\{([A-Z0-9_]+)\}")
 
 PILOT_REPORTS_DIR = Path("C:/Users/fgkenas/Globiled/Marina Bagourdi - Μεταβλητές/Πιλοτικές Αναφορές")
 
+
+def _copy_to_pilot_reports_dir(path: Path, subdir: str = "") -> None:
+    """Copy a finished report into PILOT_REPORTS_DIR (the shared folder on
+    the Windows machine these are issued from). Skipped where that path is
+    not an absolute one: on macOS/Linux "C:/..." is a relative path, and
+    the copy created a literal "C:" folder inside the project on every run."""
+    if not PILOT_REPORTS_DIR.is_absolute():
+        return
+    dest = PILOT_REPORTS_DIR / subdir if subdir else PILOT_REPORTS_DIR
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(str(path), str(dest / path.name))
+
 ELLADA2_LOGO_PATH = Path(__file__).parent / "ellada2" / "Greece 2.0_NextGeneration_gr 1.png"
 
 
@@ -643,6 +655,14 @@ def render_docx(template_path: Path, tags: Dict[str, str], out_path: Path) -> No
     # it before any text matching -- 'Πίνακας 1' and 'Εικόνα 1' used to come out
     # as 'Ξ\xa0Ξ―Ξ½Ξ±ΞΊΞ±Ο‚ 1' in the delivered reports.
     cover_page.repair_double_encoded_greek(doc)
+    # The caption fields' instructions are stored the same way and that pass
+    # reads visible text only: «SEQ Πίνακας» / «SEQ Εικόνα» stayed garbled, and
+    # Word offers a SEQ name as a caption label (Insert Caption listed
+    # 'Ξ\xa0Ξ―Ξ½Ξ±ΞΊΞ±Ο‚').
+    for instr in doc.element.body.iter(qn("w:instrText")):
+        repaired = cover_page._undouble(instr.text or "")
+        if repaired:
+            instr.text = repaired
     _replace_image_placeholders(doc, sanitized)
     _replace_google_maps_link(doc, sanitized)
     for paragraph in _iter_paragraphs(doc):
@@ -751,9 +771,7 @@ def generate_bridge_docx(
         add_ellada2_logo(doc)
         doc.save(str(out_path))
         try:
-            dest = PILOT_REPORTS_DIR / region_code if region_code else PILOT_REPORTS_DIR
-            dest.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(out_path), str(dest / out_path.name))
+            _copy_to_pilot_reports_dir(out_path, region_code)
         except Exception as e:
             print(f"     ! Failed to copy to pilot reports dir: {e}")
         return out_path
@@ -882,9 +900,7 @@ def generate_bridge_docx(
     add_ellada2_logo(doc)
     doc.save(str(out_path))
     try:
-        dest = PILOT_REPORTS_DIR / region_code if region_code else PILOT_REPORTS_DIR
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(out_path), str(dest / out_path.name))
+        _copy_to_pilot_reports_dir(out_path, region_code)
     except Exception as e:
         print(f"     ! Failed to copy to pilot reports dir: {e}")
     return out_path
@@ -2902,8 +2918,7 @@ def generate_report(
     add_ellada2_logo(main_doc)
     main_doc.save(str(out_path))
     try:
-        PILOT_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(out_path), str(PILOT_REPORTS_DIR / out_path.name))
+        _copy_to_pilot_reports_dir(out_path)
     except Exception as e:
         print(f"     ! Failed to copy combined report to pilot reports dir: {e}")
     print(f"Report saved:     {out_path}")

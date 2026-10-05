@@ -39,6 +39,7 @@ from docx.oxml.shared import qn
 from docxcompose.composer import Composer
 
 import cover_page
+import report_preamble
 
 # ---------------------------------------------------------------------------
 # Re-use all helpers from main.py
@@ -247,8 +248,8 @@ def _replace_ellada2_logo_in_doc(doc: Document) -> None:
 B_SECTION_HEADING = "Β. Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα"
 
 
-def _add_b_heading(doc: Document) -> None:
-    """Insert the single 'B' section heading into the document."""
+def _add_b_heading(doc: Document):
+    """Insert the single 'B' section heading into the document; returns it."""
     # Region template uses Heading 2 for A, so use Heading 2 for B as well
     try:
         para = doc.add_paragraph(B_SECTION_HEADING, style="Heading 2")
@@ -261,6 +262,7 @@ def _add_b_heading(doc: Document) -> None:
         run.bold = True
         run.font.size = Pt(14)
     para.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    return para
 
 
 def _extract_bridge_display_name(source: Document) -> str | None:
@@ -292,6 +294,26 @@ def _strip_b_heading_only(source: Document) -> None:
         if B_SECTION_HEADING in text or text.replace("\t", " ") == B_SECTION_HEADING:
             body.remove(para._element)
             return
+
+
+def _strip_through_b_heading(source: Document) -> bool:
+    """Remove the B section heading and everything ahead of it (in-place).
+
+    A per-bridge document opens with the two static chapters main.py puts in
+    front of its B heading («Πλαίσιο ερμηνείας», «Συντελεστές»). The region
+    document carries them once, ahead of its introduction, so here they go
+    with the heading -- left in, they followed the region's own B heading and
+    were repeated for every bridge. Returns False, removing nothing, when the
+    heading is not found."""
+    body = source.element.body
+    for para in source.paragraphs:
+        text = "".join(r.text for r in para.runs).strip()
+        if B_SECTION_HEADING in text or text.replace("\t", " ") == B_SECTION_HEADING:
+            for el in list(body.iterchildren()):
+                body.remove(el)
+                if el is para._element:
+                    return True
+    return False
 
 
 def _strip_b_heading_from_doc(source: Document) -> None:
@@ -359,10 +381,11 @@ def _generate_bridge_docx(
 # Cover: the same title block as the TER and Bimonthly reports
 # ---------------------------------------------------------------------------
 COVER_KICKER = "ΤΕΧΝΙΚΗ ΕΚΘΕΣΗ ΠΙΛΟΤΙΚΗΣ ΛΕΙΤΟΥΡΓΙΑΣ"
-COVER_METADATA_PREFIXES = ("Περίοδος Αναφοράς:",)
+COVER_BRIDGE_PREFIX = "Κώδ. Γέφυρας:"
+COVER_METADATA_PREFIXES = (COVER_BRIDGE_PREFIX, "Περίοδος Αναφοράς:")
 
 
-def _rebuild_cover_title_block(doc: Document) -> bool:
+def _rebuild_cover_title_block(doc: Document, bridge_code: str = "") -> bool:
     """Turn the region template's two floating text boxes («ΠΕΡΙΦΕΡΕΙΑ
     {REGION}», «ΤΕΧΝΙΚΗ ΕΚΘΕΣΗ ΑΠΟΤΕΛΕΣΜΑΤΑ ΠΙΛΟΤΙΚΗΣ ΛΕΙΤΟΥΡΓΙΑΣ») into the
     right-aligned body title block the TER and Bimonthly covers use: kicker,
@@ -399,6 +422,9 @@ def _rebuild_cover_title_block(doc: Document) -> bool:
 
     from docx.oxml import OxmlElement
     lines = [COVER_KICKER, "ΠΕΡΙΦΕΡΕΙΑ {REGION}", "Περίοδος Αναφοράς: {DATE_RANGE}"]
+    if bridge_code:
+        # A document for one bridge names it, as the TER and Bimonthly covers do.
+        lines.insert(2, f"{COVER_BRIDGE_PREFIX} {bridge_code}")
     previous = logo_tbl
     for line in lines:
         p = OxmlElement("w:p")
@@ -607,6 +633,39 @@ def generate_region_report(
 
     print(f"\n  Per-bridge files: {bridge_paths}")
 
+    assemble_region_report(bridge_paths, out_path, region_template=region_template,
+                           region_display=region_display, date_range=date_range,
+                           logo_path=logo_path)
+    print(f"\nRegion report saved: {out_path}")
+    # The shared folder on the Windows machine these are issued from. Elsewhere
+    # "C:/..." is a relative path, and the copy made a "C:" folder in the project.
+    if REGIONAL_REPORTS_DIR.is_absolute():
+        try:
+            REGIONAL_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(out_path), str(REGIONAL_REPORTS_DIR / out_path.name))
+            print(f"  Copied to: {REGIONAL_REPORTS_DIR / out_path.name}")
+        except Exception as e:
+            print(f"  ! Failed to copy to regional reports dir: {e}")
+
+
+def assemble_region_report(
+    bridge_paths: list[Path],
+    out_path: Path,
+    *,
+    region_template: Path,
+    region_display: str,
+    date_range: str,
+    logo_path: Optional[Path] = None,
+    bridge_codes: Optional[list[str]] = None,
+) -> Path:
+    """The region template's front matter (cover, official table, «Α. Εισαγωγή»)
+    followed by the given per-bridge documents, saved as out_path.
+
+    `bridge_codes`, the code names of bridge_paths in order, is for a caller
+    whose files are not named <code_name>.docx (add_front_matter). With it, a
+    document of ONE bridge names that bridge on the cover, under the region.
+    """
+    bridge_code = bridge_codes[0] if bridge_codes and len(bridge_paths) == 1 else ""
     # --- Step 5: open region template, replace placeholders ---
     print(f"\nOpening region template: {region_template}")
     region_doc = Document(str(region_template))
@@ -614,7 +673,7 @@ def generate_region_report(
     # repair it before anything matches on text. Then the cover's floating
     # text boxes become the TER/Bimonthly title block.
     cover_page.repair_double_encoded_greek(region_doc)
-    _rebuild_cover_title_block(region_doc)
+    _rebuild_cover_title_block(region_doc, bridge_code)
     _set_doc_font(region_doc)
 
     # Replace text placeholders
@@ -639,6 +698,20 @@ def generate_region_report(
 
     _restyle_cover(region_doc)
 
+    # Πλαίσιο ερμηνείας + Συντελεστές, once, ahead of «Α. Εισαγωγή» -- the
+    # chapters every per-bridge document opens with (main.generate_bridge_docx)
+    # and that are taken out of each one below. Anchored on the first heading,
+    # as there, so a retitled template still places them.
+    intro_heading = next(
+        (p for p in region_doc.paragraphs
+         if p.style is not None and (p.style.name or "").startswith("Heading")
+         and p.text.strip()), None)
+    if intro_heading is not None:
+        report_preamble.insert_before(
+            region_doc, intro_heading, start_number=1, heading_level=2, body_size=10)
+    else:
+        print("  ! no heading found; Πλαίσιο ερμηνείας/Συντελεστές not inserted")
+
     # --- Step 6: append bridge sections using docxcompose Composer ---
     # Add the 'B' heading once before the first bridge
     if bridge_paths:
@@ -646,37 +719,86 @@ def generate_region_report(
         # Copy heading styles from the first bridge doc so appended Heading 4/5
         # paragraphs are recognized in the merged document
         _copy_styles_from_source(region_doc, Document(str(bridge_paths[0])))
-    
+
     composer = Composer(region_doc)
-    
+
     for seq, bridge_path in enumerate(bridge_paths, start=1):
         print(f"  Appending {bridge_path.name}...")
         bridge_doc = Document(str(bridge_path))
         display_name = _extract_bridge_display_name(bridge_doc)
-        code_name = bridge_path.stem
+        code_name = bridge_codes[seq - 1] if bridge_codes else bridge_path.stem
         # Update the bridge heading number in-place so it stays with the bridge content
         _replace_bridge_heading_number(bridge_doc, seq, display_name or code_name)
-        # Remove the B heading from the bridge doc; the region doc already has its own B heading
-        _strip_b_heading_only(bridge_doc)
+        # Remove the B heading from the bridge doc, with the opening chapters
+        # ahead of it; the region doc already has its own of both
+        _strip_through_b_heading(bridge_doc)
         # Remove the per-bridge trailing Ellada 2.0 logo; the region report adds its own at the end
         _strip_trailing_logo(bridge_doc)
-        
+
         # Start each bridge on a new page (except the first, which is right after B heading)
         if seq > 1:
             add_page_break(composer.doc)
         composer.append(bridge_doc)
-    
+
     # Save the merged document
     _enforce_report_formatting(composer.doc)
     add_ellada2_logo(composer.doc)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     composer.save(str(out_path))
-    print(f"\nRegion report saved: {out_path}")
+    return out_path
+
+
+def _format_window(start: str, end: str) -> str:
+    """('2025-09-18', '2025-11-18') -> '18/09/2025 - 18/11/2025', as on the cover."""
+    from datetime import datetime
+    shown = []
+    for value in (start, end):
+        try:
+            shown.append(datetime.strptime(str(value)[:10], "%Y-%m-%d").strftime("%d/%m/%Y"))
+        except (ValueError, IndexError):
+            shown.append(str(value or ""))
+    return " - ".join(shown) if any(shown) else ""
+
+
+def add_front_matter(
+    bridge_paths: list[Path],
+    out_path: Path,
+    *,
+    code_names: list[str],
+    date_range: tuple[str, str] = ("", ""),
+    region_template: Optional[Path] = None,
+) -> Path:
+    """Bridge reports that are already on disk, as one document with the region
+    report's front matter.
+
+    generate_bridge_docx writes a bridge's section on its own -- it opens at
+    «Β. Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα», being one chapter of
+    the region document. This puts the same cover, official table and
+    introduction in front of the given bridges, for a caller that generates
+    them itself and one at a time (the Smart Bridges GUI): one bridge, whose
+    cover then names it, or several of one region. `code_names` are theirs in
+    order; the region is read off the first ("ΚΡ_004_ΓΙΟ" -> "ΚΡ"), as
+    generate_region_report does for a list. `date_range` is the period on the
+    cover, as ('YYYY-MM-DD', 'YYYY-MM-DD').
+    """
+    region_code = code_names[0].split("_")[0]
     try:
-        REGIONAL_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(out_path), str(REGIONAL_REPORTS_DIR / out_path.name))
-        print(f"  Copied to: {REGIONAL_REPORTS_DIR / out_path.name}")
-    except Exception as e:
-        print(f"  ! Failed to copy to regional reports dir: {e}")
+        _codes, region_meta = fetch_region_bridges(region_code)
+    except Exception as exc:
+        print(f"  ! Could not fetch region meta for '{region_code}': {exc}")
+        region_meta = {}
+    region_display = (region_meta.get("region_name_el_report")
+                      or region_meta.get("region_name_el") or region_code)
+    logo_path = (_get_logo_path(region_display)
+                 or _get_logo_path(region_meta.get("region_name_el", "")))
+    return assemble_region_report(
+        [Path(p) for p in bridge_paths], Path(out_path),
+        region_template=region_template or Path(__file__).parent / "region_template.docx",
+        region_display=region_display,
+        date_range=_format_window(*date_range),
+        logo_path=logo_path,
+        bridge_codes=list(code_names),
+    )
 
 
 # ---------------------------------------------------------------------------
