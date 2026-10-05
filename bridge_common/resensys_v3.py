@@ -938,6 +938,15 @@ def simple_fetch(sid: str, did: str, df_code: str, start_unix: float, end_unix: 
         rows, field = _rows_from_response(resp.json())
         rows_all.extend(rows)
         field_all = field_all or field
+    # Only what was asked for. The chunks are the script's fixed length, so
+    # the last one runs past end_unix and the server answers with up to a
+    # chunk of the NEXT block as well; returned as they came, those rows were
+    # written into this block's cache file -- about twice its samples, the
+    # second half belonging to its neighbour (04/10/2026: 184 of the 283
+    # blocks written in one night, and a Pilot chart that failed on the
+    # doubled series). The requests themselves are unchanged.
+    lo, hi = float(start_unix), float(end_unix)
+    rows_all = [row for row in rows_all if lo <= row[0] <= hi]
     return rows_all, field_all
 
 
@@ -1109,7 +1118,11 @@ def prefetch(requests_: list[dict], log=print, workers: int | None = None) -> di
 
     failed = 0
     if to_download:
-        n_workers = workers or max(1, min(len(requests_), MAX_CONCURRENT_REQUESTS))
+        # api_rate_limiter's value, read now: Settings can change it at
+        # runtime, and the bare name was never imported here -- every
+        # prefetch that had something to download died with NameError.
+        n_workers = workers or max(1, min(len(requests_),
+                                         api_rate_limiter.MAX_CONCURRENT_REQUESTS))
         with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="prefetch") as pool:
             futures = {
                 pool.submit(fetch_data_v3, r["sid"], r["did"], r["df_code"], r["start"], r["end"],
