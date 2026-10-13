@@ -157,6 +157,142 @@ def _cached_fetch_bridge(code_name: str) -> dict:
     return data
 
 
+# Charts and statistics a report run writes into graphs/<bridge>/ and the
+# sections then pick up by pattern.
+_RUN_PRODUCT_PATTERNS = (
+    "*_strain.png", "*_temperature.png", "*_strain_comp.png",
+    "*_acceleration.png", "*_accel_highrate.png", "*_wls.png",
+    "*_strain_stats.csv", "*_temperature_stats.csv", "*_acceleration_stats.csv",
+)
+
+
+def _clear_previous_run_products(graphs_dir: Path) -> None:
+    """Remove the previous run's charts and statistics before this run
+    fetches anything. The sections read graphs/<bridge>/ by file pattern,
+    so whatever an earlier run left there -- another period, or sensors
+    whose fetch fails this time -- went into the new report unmarked."""
+    removed = 0
+    for pattern in _RUN_PRODUCT_PATTERNS:
+        for old in graphs_dir.glob(pattern):
+            try:
+                old.unlink()
+                removed += 1
+            except OSError as exc:
+                print(f"     ! could not remove {old.name}: {exc}")
+    if removed:
+        print(f"     Cleared {removed} file(s) of a previous run from {graphs_dir}")
+
+
+_FETCH_FAILED_TEXT = {
+    "strain": "Τα δεδομένα παραμόρφωσης δεν ήταν διαθέσιμα κατά τη σύνταξη της αναφοράς: "
+              "η λήψη τους από τον διακομιστή απέτυχε. Η ενότητα δεν έχει συμπληρωθεί.",
+    "temperature": "Τα δεδομένα θερμοκρασίας δεν ήταν διαθέσιμα κατά τη σύνταξη της αναφοράς: "
+                   "η λήψη τους από τον διακομιστή απέτυχε. Η ενότητα δεν έχει συμπληρωθεί.",
+    "accel": "Τα δεδομένα επιτάχυνσης δεν ήταν διαθέσιμα κατά τη σύνταξη της αναφοράς: "
+             "η λήψη τους από τον διακομιστή απέτυχε. Η ενότητα δεν έχει συμπληρωθεί.",
+}
+
+
+def _missing_data_text(no_data_text: str, kind: str, fetch_failed) -> str:
+    """What an empty section says. "No data" and "the fetch failed" are
+    different findings and read differently: the first is about the
+    bridge, the second about the run that produced the report."""
+    return _FETCH_FAILED_TEXT[kind] if fetch_failed else no_data_text
+
+
+def _fetch_failed_note(fetch_failed) -> str:
+    """Sentence under a table that is missing sensors because their fetch
+    failed ('' when none did, or when all did and the table is absent)."""
+    names = [shorten_sensor_name(str(n)) for n in (fetch_failed or []) if n != "*"]
+    if not names:
+        return ""
+    return ("Σημείωση: η λήψη δεδομένων από τον διακομιστή απέτυχε για "
+            f"{len(names)} αισθητήρ{'α' if len(names) == 1 else 'ες'} "
+            f"({', '.join(names)}), που δεν περιλαμβάν{'εται' if len(names) == 1 else 'ονται'} στον πίνακα.")
+
+
+def _check_failure_text(result: dict) -> str:
+    """The reason a status check gave no verdict, in words for the report.
+    The raw upstream text ("HTTP 500", a urllib3 exception) used to go
+    straight into the table."""
+    err = str((result or {}).get("error") or "")
+    low = err.lower()
+    if "api_key" in low:
+        return "Ο έλεγχος δεν εκτελέστηκε: δεν έχει οριστεί κλειδί πρόσβασης στον διακομιστή"
+    if "timed out" in low or "timeout" in low:
+        return "Ο διακομιστής δεν απάντησε εγκαίρως· ο έλεγχος δεν ολοκληρώθηκε"
+    if low.startswith("upstream error"):
+        return "Δεν ήταν δυνατή η επικοινωνία με τον διακομιστή· ο έλεγχος δεν ολοκληρώθηκε"
+    if (result or {}).get("status_code") or low.startswith("http"):
+        return "Σφάλμα του διακομιστή κατά τον έλεγχο· η κατάσταση δεν είναι διαθέσιμη"
+    return "Ο έλεγχος δεν ολοκληρώθηκε· η κατάσταση δεν είναι διαθέσιμη"
+
+
+def _format_measurement_time(value) -> str:
+    """The time a reading was actually taken, as DD/MM/YYYY HH:MM, or "—"
+    when there is none. The status tables used to print the last day of
+    the period at 14:00 on every row, whatever the reading's own time."""
+    text = str(value or "").strip()
+    if not text:
+        return "—"
+    if not re.match(r"\d{4}-\d{2}-\d{2}", text):
+        return text  # not ISO-like: print as given rather than guess day/month
+    try:
+        return pd.to_datetime(text).strftime("%d/%m/%Y %H:%M")
+    except (ValueError, TypeError):
+        return text
+
+
+_TOP_STRAIN_SENSORS = 4
+
+
+def _strain_selection(stats_csv) -> tuple[set, int]:
+    """(sensors whose charts go in the main text, number of sensors with data).
+
+    The _TOP_STRAIN_SENSORS with the largest variation over the period,
+    |max - min| in με. Ranking by the largest absolute reading, as before,
+    ranked the gauges by their zero offset (several hundred με) rather
+    than by how much they responded."""
+    if not (stats_csv and Path(stats_csv).exists()):
+        return set(), 0
+    try:
+        df = pd.read_csv(stats_csv, encoding="utf-8-sig")
+        min_col, max_col = "Ελάχιστη τιμή (με)", "Μέγιστη τιμή (με)"
+        if min_col not in df.columns or max_col not in df.columns:
+            return set(), len(df)
+
+        df["_variation"] = (df[max_col].astype(float) - df[min_col].astype(float)).abs()
+        top = df.sort_values("_variation", ascending=False).head(_TOP_STRAIN_SENSORS)
+        return set(top["Αισθητήρας"].str.replace("_strain", "", regex=False)), len(df)
+    except Exception as exc:
+        print(f"  ! top sensor selection failed: {exc}")
+        return set(), 0
+
+
+def _strain_selection_sentence(n_sensors: int) -> str:
+    """Which sensors' charts follow the summary table, by how many have data."""
+    if n_sensors > _TOP_STRAIN_SENSORS:
+        return (f" Στη συνέχεια, από τους {n_sensors} αισθητήρες παρουσιάζονται ενδεικτικά "
+                "οι τέσσερις με τη μεγαλύτερη διακύμανση.")
+    if n_sensors > 1:
+        return f" Στη συνέχεια παρουσιάζονται οι καταγραφές και των {n_sensors} αισθητήρων."
+    if n_sensors == 1:
+        return " Στη συνέχεια παρουσιάζεται η καταγραφή του αισθητήρα."
+    return ""
+
+
+def _is_water_level_sensor(sensor: dict) -> bool:
+    """A water-level sensor, by type or by code name. The type alone is not
+    enough: the bridge API calls these "Water Sensor", and every check here
+    asked for "waterlevel", so a WL-nn sensor was listed in the battery
+    table while the report said the bridge had no water-level sensors."""
+    stype = re.sub(r"[\s_-]+", "", (sensor.get("type") or "").lower())
+    if stype in ("waterlevel", "watersensor", "wls", "wl"):
+        return True
+    name = (sensor.get("Code_name") or sensor.get("code_name") or "").upper()
+    return re.search(r"(^|-)WLS?-?\d", name) is not None
+
+
 def _batch_check_sensors(sensors: list, check_fn, precomputed: dict | None = None) -> dict:
     """Execute check_fn(device_id) in parallel for all sensors.
 
@@ -190,7 +326,7 @@ def _run_all_checkers(sensors: list) -> dict[str, dict]:
     strain_sensors = [s for s in sensors if "strain" in (s.get("type") or "").lower()] if sensors else []
     accel_only = [s for s in sensors if (s.get("type") or "").lower() in ("accelerometer", "accel", "vibration")] if sensors else []
     gw_sensors = [s for s in sensors if (s.get("type") or "").lower() in ("gateway", "gateaway", "gw", "snmx")] if sensors else []
-    wl_sensors = [s for s in sensors if (s.get("type") or "").lower() == "waterlevel"] if sensors else []
+    wl_sensors = [s for s in sensors if _is_water_level_sensor(s)] if sensors else []
 
     results: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=5) as ex:
@@ -306,6 +442,7 @@ class Counter:
     def __init__(self):
         self.table_num = 1  # Start at 1 so first table is 2 (template has Table 1)
         self.figure_num = 0
+        self.status_section = 1  # x.4.1 is the data-consumption subsection
 
     def next_table(self) -> int:
         self.table_num += 1
@@ -314,6 +451,20 @@ class Counter:
     def next_figure(self) -> int:
         self.figure_num += 1
         return self.figure_num
+
+    def next_status_section(self) -> int:
+        """Number of the next x.4.N subsection. x.4.1 (data consumption) is
+        fixed; the status tables after it are numbered as they are written,
+        so a disabled or skipped table leaves no gap."""
+        self.status_section += 1
+        return self.status_section
+
+
+def _next_figure_number(counter, previous: int) -> int:
+    """Number for the figure about to be captioned. Taken per figure, not
+    per section: a section that claimed one number and counted on locally
+    restarted the next section inside its own range (duplicate Σχήμα N)."""
+    return counter.next_figure() if counter else previous + 1
 
 
 
@@ -528,7 +679,7 @@ def add_strain_appendix_section_to_docx(
 
     if graphs_dir.exists():
         strain_charts = sorted(graphs_dir.glob("*_strain_comp.png"))
-        figure_num = counter.next_figure() if counter else 400  # Start figure numbers from 400 for appendix
+        figure_num = 399  # used only without a counter
         for chart_path in strain_charts:
             sensor_name = chart_path.stem.replace("_strain_comp", "")
             # Only show remaining sensors (not in top 25%)
@@ -542,6 +693,7 @@ def add_strain_appendix_section_to_docx(
             caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
             caption.paragraph_format.space_before = Pt(0)
             caption.paragraph_format.space_after = Pt(0)
+            figure_num = _next_figure_number(counter, figure_num)
             run = caption.add_run(
                 f"Σχήμα {figure_num}: Πρωτογενή δεδομένα παραμόρφωσης (raw) "
                 f"και διορθωμένα δεδομένα (temperature-compensated) "
@@ -550,7 +702,6 @@ def add_strain_appendix_section_to_docx(
             run.italic = True
             run.font.size = Pt(10)
             run.font.name = "Arial"
-            figure_num += 1
 
             # Add empty line between plots
             p_space = doc.add_paragraph()
@@ -564,6 +715,7 @@ def add_strain_appendix_section_to_docx(
                 caption = doc.add_paragraph()
                 caption.style = "Caption"
                 caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                figure_num = _next_figure_number(counter, figure_num)
                 run = caption.add_run(
                     f"Σχήμα {figure_num}: Καθημερινές μετρήσεις θερμοκρασίας κατά τη διάρκεια "
                     f"περιόδου παρακολούθησης (Αισθητήρας: {sensor_name})"
@@ -571,7 +723,6 @@ def add_strain_appendix_section_to_docx(
                 run.italic = True
                 run.font.size = Pt(10)
                 run.font.name = "Arial"
-                figure_num += 1
 
     print(f"  [OK] Added strain appendix section")
 
@@ -733,6 +884,11 @@ def generate_bridge_docx(
     tags = build_tag_map(data)
     if extra_tags:
         tags.update(extra_tags)
+    # The template prints " m" after the carriageway width, and the API
+    # value often carries its own unit ("7,2 μέτρα"): drop the latter.
+    _width_tag = "BRIDGE_INFO_DIASTASEIS_ODOSTRWMATOS_0"
+    if isinstance(tags.get(_width_tag), str):
+        tags[_width_tag] = re.sub(r"\s*(μέτρα|μέτρο|μ\.?|m\.?)\s*$", "", tags[_width_tag], flags=re.IGNORECASE)
 
     out_path = out_dir / f"{code_name}.docx"
     try:
@@ -745,6 +901,7 @@ def generate_bridge_docx(
     safe_name = safe_filename(code_name)
     graphs_dir = Path("graphs") / safe_name
     graphs_dir.mkdir(parents=True, exist_ok=True)
+    _clear_previous_run_products(graphs_dir)
 
     all_sensors: list = []
     for region in data.get("regions", []):
@@ -752,6 +909,10 @@ def generate_bridge_docx(
             for site in bridge.get("sites", []):
                 for sensor in site.get("sensors", []):
                     sensor["site_id"] = site.get("site_id")
+                    # One spelling from here on, which is also the one the
+                    # shared wls_raw_charts and the WLS tables filter on.
+                    if _is_water_level_sensor(sensor):
+                        sensor["type"] = "waterlevel"
                     all_sensors.append(sensor)
 
     print(f"     Found {len(all_sensors)} sensors")
@@ -786,6 +947,12 @@ def generate_bridge_docx(
             sensor_result = process_all_sensor_data(all_sensors, graphs_dir)
     except Exception as exc:
         print(f"     ! sensor data processing failed: {exc}")
+        # Nothing was processed: every family counts as a failed fetch.
+        sensor_result = {"fetch_failed": {"strain": ["*"], "accel": ["*"]}}
+
+    fetch_failed = sensor_result.get("fetch_failed") or {}
+    strain_fetch_failed = fetch_failed.get("strain") or []
+    accel_fetch_failed = fetch_failed.get("accel") or []
 
     pilot_start = sensor_result.get("pilot_start", "")
     pilot_finish = sensor_result.get("pilot_finish", "")
@@ -851,11 +1018,11 @@ def generate_bridge_docx(
     checker_results = _run_all_checkers(all_sensors) if all_sensors else {}
 
     for fn, kwargs in [
-        (add_deformation_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, stats_csv=stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number)),
-        (add_temperature_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, counter=counter, stats_csv=stats_csv, temp_stats_csv=temp_stats_csv, bridge_number=bridge_number)),
-        (add_acceleration_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, accel_stats_csv=accel_stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number)),
+        (add_deformation_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, stats_csv=stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number, fetch_failed=strain_fetch_failed)),
+        (add_temperature_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, counter=counter, stats_csv=stats_csv, temp_stats_csv=temp_stats_csv, bridge_number=bridge_number, fetch_failed=strain_fetch_failed)),
+        (add_acceleration_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, accel_stats_csv=accel_stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number, fetch_failed=accel_fetch_failed, accel_notes=sensor_result.get("accel_notes"))),
         (add_wls_raw_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, sensors=all_sensors, counter=counter, bridge_number=bridge_number)),
-        (add_processed_data_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, counter=counter, bridge_number=bridge_number)),
+        (add_processed_data_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, counter=counter, bridge_number=bridge_number, strain_fetch_failed=strain_fetch_failed, accel_fetch_failed=accel_fetch_failed)),
         (add_influence_lines_section_to_docx, dict(doc=doc, code_name=code_name, data=data, counter=counter, bridge_number=bridge_number)),
     ]:
         try:
@@ -876,19 +1043,19 @@ def generate_bridge_docx(
                     print(f"     Data consumption (MySQL): {data_usage_mb} MB for sites {unique_site_ids}")
         except Exception as e:
             print(f"     ! MySQL data consumption failed: {e}")
+        # No fallback figure. The bytes this run downloaded from the API
+        # used to be printed here as "(est.)": that is the report's own
+        # traffic, not the gateways' cellular consumption.
         if not data_usage_mb:
-            api_mb = api_bytes_tracker.get_total_mb()
-            if api_mb > 0:
-                data_usage_mb = f"{api_mb:.1f} (est.)"
-                print(f"     Data consumption (API estimate): {data_usage_mb} MB")
+            print("     ! Data consumption not available (MySQL); the report says so")
 
     for fn, kwargs in [
         (add_data_devices_section_to_docx, dict(doc=doc, bridge_name=bridge_display_name, data_usage_mb=data_usage_mb, chart_start=pilot_start, chart_end=pilot_finish, sensors=all_sensors, counter=counter, bridge_number=bridge_number)),
         (add_battery_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, precomputed=checker_results.get("battery"), pilot_finish=pilot_finish)),
         # RSSI disabled — server-side bug in /rssi_status endpoint (2025-07-30)
         # (add_signal_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, pilot_finish=pilot_finish)),
-        (add_strain_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, strain_14h=strain_14h_values, precomputed=checker_results.get("strain"), pilot_finish=pilot_finish)),
-        (add_hpa_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, hpa_14h=hpa_14h_values, precomputed=checker_results.get("hpa"), pilot_finish=pilot_finish)),
+        (add_strain_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, strain_14h=strain_14h_values, precomputed=checker_results.get("strain"), pilot_finish=pilot_finish, fetch_failed=strain_fetch_failed)),
+        (add_hpa_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, hpa_14h=hpa_14h_values, precomputed=checker_results.get("hpa"), pilot_finish=pilot_finish, fetch_failed=accel_fetch_failed)),
         (add_charge_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, precomputed=checker_results.get("charge"), pilot_finish=pilot_finish)),
         (add_wls_section_to_docx, dict(doc=doc, sensors=all_sensors, counter=counter, bridge_number=bridge_number, precomputed=checker_results.get("wls"), pilot_finish=pilot_finish)),
     ]:
@@ -980,6 +1147,7 @@ def add_deformation_section_to_docx(
     bridge_name: str = "",
     counter: Counter | None = None,
     bridge_number: int = 1,
+    fetch_failed: list | None = None,
 ) -> None:
     """Append section 1.1 (deformation) to the document, after the bridge content."""
 
@@ -1019,8 +1187,8 @@ def add_deformation_section_to_docx(
     p = doc.add_paragraph(
         "Παρακάτω παρουσιάζονται συνοπτικά οι μετρήσεις παραμορφώσεων που καταγράφηκαν "
         "ανά αισθητήρα κατά την περίοδο της Πιλοτικής Λειτουργίας. Οι καταγραφές συνοψίζονται "
-        "στον παρακάτω Πίνακα και στην συνέχεια παρουσιάζονται, ενδεικτικά, οι καταγραφές "
-        "που αφορούν στους τέσσερις αισθητήρες με τις υψηλότερες μετρήσεις παραμόρφωσης."
+        "στον παρακάτω Πίνακα."
+        + _strain_selection_sentence(_strain_selection(stats_csv)[1])
     )
     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     ins(p)
@@ -1065,26 +1233,19 @@ def add_deformation_section_to_docx(
         anchor_el.addnext(table._tbl)
         anchor_el = table._tbl
     else:
-        p = doc.add_paragraph("(Δεν βρέθηκαν δεδομένα στατιστικών)")
+        p = doc.add_paragraph(_missing_data_text("(Δεν βρέθηκαν δεδομένα στατιστικών)", "strain", fetch_failed))
+        ins(p)
+
+    if stats_csv and stats_csv.exists() and _fetch_failed_note(fetch_failed):
+        p = doc.add_paragraph(_fetch_failed_note(fetch_failed))
         ins(p)
 
     p = doc.add_paragraph()
     ins(p)
 
-    # Select top 4 strain sensors by max absolute value (or fewer if less than 4 exist)
+    # The sensors shown here: the four with the largest relative variation
     top_strain_sensors = set()
-    if stats_csv and stats_csv.exists():
-        try:
-            df_stats = pd.read_csv(stats_csv, encoding="utf-8-sig")
-            _min_col = "Ελάχιστη τιμή (με)"
-            _max_col = "Μέγιστη τιμή (με)"
-            if _min_col in df_stats.columns and _max_col in df_stats.columns:
-                df_stats["abs_max"] = df_stats.apply(lambda row: max(abs(row[_min_col]), abs(row[_max_col])), axis=1)
-                df_sorted = df_stats.sort_values("abs_max", ascending=False)
-                n_top = min(4, len(df_sorted))
-                top_strain_sensors = set(df_sorted.head(n_top)["Αισθητήρας"].str.replace("_strain", "", regex=False))
-        except Exception as _exc:
-            print(f"  ! top sensor selection failed: {_exc}")
+    top_strain_sensors, _n_strain = _strain_selection(stats_csv)
 
     # Check if there are strain charts
     has_charts = False
@@ -1098,13 +1259,15 @@ def add_deformation_section_to_docx(
             has_charts = True
             break
 
-    if not has_charts:
+    # One statement per cause: when the table above already says the fetch
+    # failed, the same sentence is not repeated for the charts.
+    if not has_charts and not (fetch_failed and not (stats_csv and stats_csv.exists())):
         p = doc.add_paragraph("Δεν έχει διαγράμματα παραμόρφωσης.")
         ins(p)
 
     if graphs_dir.exists():
         strain_charts = sorted(graphs_dir.glob("*_strain.png"))
-        figure_num = counter.next_figure() if counter else 153
+        figure_num = 152  # used only without a counter
         for chart_path in strain_charts:
             sensor_name = chart_path.stem.replace("_strain", "")
             # Only show top 4 sensors in main section
@@ -1119,6 +1282,7 @@ def add_deformation_section_to_docx(
             caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
             caption.paragraph_format.space_before = Pt(0)
             caption.paragraph_format.space_after = Pt(0)
+            figure_num = _next_figure_number(counter, figure_num)
             run = caption.add_run(
                 f"Σχήμα {figure_num}: Πρωτογενή δεδομένα παραμόρφωσης (raw) "
                 f"(Αισθητήρας: {sensor_name})"
@@ -1127,7 +1291,6 @@ def add_deformation_section_to_docx(
             run.font.size = Pt(10)
             run.font.name = "Arial"
             ins(caption)
-            figure_num += 1
 
             p_space = doc.add_paragraph()
             p_space.paragraph_format.space_after = Pt(12)
@@ -1146,6 +1309,7 @@ def add_temperature_section_to_docx(
     stats_csv: Path | None = None,
     temp_stats_csv: Path | None = None,
     bridge_number: int = 1,
+    fetch_failed: list | None = None,
 ) -> None:
     """Append 1.1.2 temperature section after the last element in the document body."""
     body = doc.element.body
@@ -1167,7 +1331,7 @@ def add_temperature_section_to_docx(
     p = doc.add_paragraph(
         "Παρακάτω παρουσιάζονται οι καθημερινές μετρήσεις θερμοκρασίας που καταγράφηκαν κατά την περίοδο της Πιλοτικής Λειτουργίας. "
         "Οι καταγραφές συνοψίζονται στον παρακάτω Πίνακα. Οι τιμές αφορούν τις καταγραφές από το εσωτερικό θερμόμετρο κάθε αισθητήρα παραμόρφωσης. "
-        "Οι καταγραφές που δείχνονται αφορούν τους τέσσερις αισθητήρες με τις υψηλότερες μετρήσεις παραμόρφωσης."
+        "Οι καταγραφές που δείχνονται αφορούν τους ίδιους αισθητήρες που παρουσιάζονται στα διαγράμματα παραμόρφωσης."
     )
     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     ins(p)
@@ -1222,20 +1386,7 @@ def add_temperature_section_to_docx(
 
     # Build top-sensor filter matching section 1.1.1 (top 4 sensors)
     top_strain_sensors: set[str] = set()
-    if stats_csv and stats_csv.exists():
-        try:
-            df_stats = pd.read_csv(stats_csv, encoding="utf-8-sig")
-            _min_col = "Ελάχιστη τιμή (με)"
-            _max_col = "Μέγιστη τιμή (με)"
-            if _min_col in df_stats.columns and _max_col in df_stats.columns:
-                df_stats["abs_max"] = df_stats.apply(
-                    lambda row: max(abs(row[_min_col]), abs(row[_max_col])), axis=1
-                )
-                df_sorted = df_stats.sort_values("abs_max", ascending=False)
-                n_top = min(4, len(df_sorted))
-                top_strain_sensors = set(df_sorted.head(n_top)["Αισθητήρας"].str.replace("_strain", "", regex=False))
-        except Exception as _exc:
-            print(f"  ! top sensor selection failed: {_exc}")
+    top_strain_sensors, _n_strain = _strain_selection(stats_csv)
 
     # Check if there are temperature charts
     has_charts = False
@@ -1249,12 +1400,12 @@ def add_temperature_section_to_docx(
             break
 
     if not has_charts:
-        p = doc.add_paragraph("Δεν έχει διαγράμματα θερμοκρασίας.")
+        p = doc.add_paragraph(_missing_data_text("Δεν έχει διαγράμματα θερμοκρασίας.", "temperature", fetch_failed))
         ins(p)
 
     if graphs_dir.exists():
         temp_charts = sorted(graphs_dir.glob("*_temperature.png"))
-        figure_num = counter.next_figure() if counter else 160
+        figure_num = 159  # used only without a counter
         for chart_path in temp_charts:
             sensor_name = chart_path.stem.replace("_temperature", "")
             if top_strain_sensors and sensor_name not in top_strain_sensors:
@@ -1266,6 +1417,7 @@ def add_temperature_section_to_docx(
             caption = doc.add_paragraph()
             caption.style = "Caption"
             caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            figure_num = _next_figure_number(counter, figure_num)
             run = caption.add_run(
                 f"Σχήμα {figure_num}: Καθημερινές μετρήσεις θερμοκρασίας κατά τη διάρκεια "
                 f"περιόδου παρακολούθησης (Αισθητήρας: {sensor_name})"
@@ -1274,7 +1426,6 @@ def add_temperature_section_to_docx(
             run.font.size = Pt(10)
             run.font.name = "Arial"
             ins(caption)
-            figure_num += 1
 
             # Add empty line between plots
             p_space = doc.add_paragraph()
@@ -1294,6 +1445,8 @@ def add_acceleration_section_to_docx(
     bridge_name: str = "",
     counter: Counter | None = None,
     bridge_number: int = 1,
+    fetch_failed: list | None = None,
+    accel_notes: list | None = None,
 ) -> None:
     """Append 1.1.3 acceleration section after the last element in the document body."""
     body = doc.element.body
@@ -1314,7 +1467,7 @@ def add_acceleration_section_to_docx(
     ins(p)
 
     p = doc.add_paragraph(
-        "Στον παρακάτω πίνακα παρουσιάζεται η μέγιστη παρατηρούμενη επιτάχυνση κατά τον άξονα Ζ, καθώς και ο αντίστοιχος μέσος όρος και η ημερήσια διακύμανση."
+        "Στον παρακάτω πίνακα παρουσιάζονται, για κάθε συσκευή και για κάθε άξονα μέτρησης, ο μέσος όρος, η ελάχιστη και η μέγιστη τιμή της επιτάχυνσης, καθώς και η διακύμανση (μέγιστη − ελάχιστη τιμή) στο εξεταζόμενο διάστημα."
     )
     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     ins(p)
@@ -1323,7 +1476,7 @@ def add_acceleration_section_to_docx(
     p_cap.style = "Caption"
     p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
     table_num = counter.next_table() if counter else 33
-    p_cap.add_run(f"Πίνακας {table_num}: Μέγιστη επιτάχυνση  κατά τον άξονα Ζ και συνολική μέγιστη επιτάχυνση ανά συσκευή").italic = True
+    p_cap.add_run(f"Πίνακας {table_num}: Σύνοψη μετρήσεων επιτάχυνσης ανά συσκευή και άξονα").italic = True
     ins(p_cap)
 
     if accel_stats_csv and accel_stats_csv.exists():
@@ -1356,7 +1509,15 @@ def add_acceleration_section_to_docx(
         anchor_el.addnext(table._tbl)
         anchor_el = table._tbl
     else:
-        p = doc.add_paragraph("(Δεν βρέθηκαν δεδομένα επιτάχυνσης)")
+        p = doc.add_paragraph(_missing_data_text("(Δεν βρέθηκαν δεδομένα επιτάχυνσης)", "accel", fetch_failed))
+        ins(p)
+
+    if accel_stats_csv and accel_stats_csv.exists() and _fetch_failed_note(fetch_failed):
+        p = doc.add_paragraph(_fetch_failed_note(fetch_failed))
+        ins(p)
+    for note in (accel_notes or []):
+        p = doc.add_paragraph(note)
+        p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
         ins(p)
 
     p = doc.add_paragraph()
@@ -1370,7 +1531,7 @@ def add_acceleration_section_to_docx(
 
     if graphs_dir.exists():
         accel_charts = sorted([p for p in graphs_dir.glob("*_acceleration.png") if not p.name.startswith('_')])
-        figure_num = counter.next_figure() if counter else 163
+        figure_num = 162  # used only without a counter
         for chart_path in accel_charts:
             stem = chart_path.stem.replace("_acceleration", "")
             # stem may be e.g. "SENSOR_NAME_hpax" or "SENSOR_NAME_hpay"
@@ -1389,14 +1550,14 @@ def add_acceleration_section_to_docx(
             caption = doc.add_paragraph()
             caption.style = "Caption"
             caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            figure_num = _next_figure_number(counter, figure_num)
             run = caption.add_run(
-                f"Σχήμα {figure_num}: Σήμα συμβάντος μέγιστης επιτάχυνσης (Αισθητήρας: {sensor_name})"
+                f"Σχήμα {figure_num}: Πρωτογενείς καταγραφές επιτάχυνσης (Αισθητήρας: {sensor_name})"
             )
             run.italic = True
             run.font.size = Pt(10)
             run.font.name = "Arial"
             ins(caption)
-            figure_num += 1
 
             # Add empty line between plots
             p_space = doc.add_paragraph()
@@ -1435,10 +1596,7 @@ def add_wls_raw_section_to_docx(
     run.font.color.rgb = RGBColor(0, 0, 0)
     ins(p)
 
-    wls_sensors = [
-        s for s in (sensors or [])
-        if (s.get("type") or "").lower() == "waterlevel"
-    ]
+    wls_sensors = [s for s in (sensors or []) if _is_water_level_sensor(s)]
 
     if not wls_sensors:
         p = doc.add_paragraph("Η γέφυρα δεν έχει αισθητήρες μέτρησης της στάθμης υδάτων.")
@@ -1457,7 +1615,7 @@ def add_wls_raw_section_to_docx(
 
     if graphs_dir.exists():
         wls_charts = sorted(graphs_dir.glob("*_wls.png"))
-        figure_num = counter.next_figure() if counter else 1
+        figure_num = 0  # used only without a counter
         for chart_path in wls_charts:
             sensor_name = chart_path.stem.replace("_wls", "")
             p = doc.add_paragraph()
@@ -1467,6 +1625,7 @@ def add_wls_raw_section_to_docx(
             caption = doc.add_paragraph()
             caption.style = "Caption"
             caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            figure_num = _next_figure_number(counter, figure_num)
             run = caption.add_run(
                 f"Σχήμα {figure_num}: Καταγραφή στάθμης υδάτων (Αισθητήρας: {sensor_name})"
             )
@@ -1474,7 +1633,6 @@ def add_wls_raw_section_to_docx(
             run.font.size = Pt(10)
             run.font.name = "Arial"
             ins(caption)
-            figure_num += 1
 
             # Add empty line between plots
             p_space = doc.add_paragraph()
@@ -1492,6 +1650,8 @@ def add_processed_data_section_to_docx(
     graphs_dir: Path,
     counter: Counter | None = None,
     bridge_number: int = 1,
+    strain_fetch_failed: list | None = None,
+    accel_fetch_failed: list | None = None,
 ) -> None:
     """Append section 1.2 (processed/algorithmic results) after the last element in the document body."""
     body = doc.element.body
@@ -1528,7 +1688,7 @@ def add_processed_data_section_to_docx(
     run.font.color.rgb = RGBColor(0, 0, 0)
     ins(p)
 
-    # Select top 4 strain sensors by max absolute value (or fewer if less than 4 exist)
+    # The sensors shown here: the four with the largest relative variation
     top_strain_sensors = set()
     # Read stats from CSV to determine top sensors
     stats_csv_path = None
@@ -1536,20 +1696,7 @@ def add_processed_data_section_to_docx(
         strain_csvs = sorted(graphs_dir.glob("*_strain_stats.csv"))
         stats_csv_path = strain_csvs[0] if strain_csvs else None
     
-    if stats_csv_path and stats_csv_path.exists():
-        try:
-            df_stats = pd.read_csv(stats_csv_path, encoding="utf-8-sig")
-            _min_col = "Ελάχιστη τιμή (με)"
-            _max_col = "Μέγιστη τιμή (με)"
-            if _min_col in df_stats.columns and _max_col in df_stats.columns:
-                df_stats["abs_max"] = df_stats.apply(
-                    lambda row: max(abs(row[_min_col]), abs(row[_max_col])), axis=1
-                )
-                df_sorted = df_stats.sort_values("abs_max", ascending=False)
-                n_top = min(4, len(df_sorted))
-                top_strain_sensors = set(df_sorted.head(n_top)["Αισθητήρας"].str.replace("_strain", "", regex=False))
-        except Exception as _exc:
-            print(f"  ! top sensor selection failed: {_exc}")
+    top_strain_sensors, _n_strain = _strain_selection(stats_csv_path)
 
     # Check if there are strain comp charts
     has_charts = False
@@ -1575,13 +1722,13 @@ def add_processed_data_section_to_docx(
         p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
         ins(p)
     else:
-        p = doc.add_paragraph("Δεν έχει διαγράμματα παραμόρφωσης.")
+        p = doc.add_paragraph(_missing_data_text("Δεν έχει διαγράμματα παραμόρφωσης.", "strain", strain_fetch_failed))
         ins(p)
 
     # Add strain comp charts (only top 4 sensors)
     if graphs_dir.exists():
         comp_charts = sorted(graphs_dir.glob("*_strain_comp.png"))
-        figure_num = counter.next_figure() if counter else 173
+        figure_num = 172  # used only without a counter
         for chart_path in comp_charts:
             sensor_name = chart_path.stem.replace("_strain_comp", "")
             # Only show top 4 sensors
@@ -1594,6 +1741,7 @@ def add_processed_data_section_to_docx(
             caption = doc.add_paragraph()
             caption.style = "Caption"
             caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            figure_num = _next_figure_number(counter, figure_num)
             run = caption.add_run(
                 f"Σχήμα {figure_num}: Καταγραφή παραμόρφωσης με και χωρίς διόρθωση θερμοκρασίας (Αισθητήρας: {sensor_name})"
             )
@@ -1601,7 +1749,6 @@ def add_processed_data_section_to_docx(
             run.font.size = Pt(10)
             run.font.name = "Arial"
             ins(caption)
-            figure_num += 1
 
             # Add empty line between plots
             p_space = doc.add_paragraph()
@@ -1640,12 +1787,19 @@ def add_processed_data_section_to_docx(
         p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
         ins(p)
     else:
-        p = doc.add_paragraph("Δεν έχει διαγράμματα επιτάχυνσης.")
+        p = doc.add_paragraph(_missing_data_text(
+            # Acceleration was recorded but nothing in it qualified as an event:
+            # a finding of its own, not the absence of charts.
+            "Κατά την περίοδο της Πιλοτικής Λειτουργίας δεν καταγράφηκε γεγονός επιτάχυνσης "
+            "πάνω από το κατώφλι ανίχνευσης."
+            if any(graphs_dir.glob("*_acceleration_stats.csv"))
+            else "Δεν έχει διαγράμματα επιτάχυνσης.",
+            "accel", accel_fetch_failed))
         ins(p)
 
     if graphs_dir.exists():
         highrate_charts = sorted(graphs_dir.glob("*_accel_highrate.png"))
-        figure_num_accel = counter.next_figure() if counter else 227
+        figure_num_accel = 226  # used only without a counter
         
         # Group charts by sensor and limit to max 4 events per sensor
         sensor_events = {}
@@ -1676,6 +1830,7 @@ def add_processed_data_section_to_docx(
                 caption = doc.add_paragraph()
                 caption.style = "Caption"
                 caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                figure_num_accel = _next_figure_number(counter, figure_num_accel)
                 run = caption.add_run(
                     f"Σχήμα {figure_num_accel}: Καταγραφή επιτάχυνσης υψηλής συχνότητας (Αισθητήρας: {display_name}{evt_label})"
                 )
@@ -1683,7 +1838,6 @@ def add_processed_data_section_to_docx(
                 run.font.size = Pt(10)
                 run.font.name = "Arial"
                 ins(caption)
-                figure_num_accel += 1
 
     # Add page break after section
     add_page_break(doc)
@@ -1712,6 +1866,7 @@ def add_data_devices_section_to_docx(
     strain_count = 0
     accel_count = 0
     gw_count = 0
+    wl_count = 0
     
     if sensors:
         # Count devices by type from the bridge API sensor metadata (no extra API calls)
@@ -1724,6 +1879,12 @@ def add_data_devices_section_to_docx(
                 accel_count += 1
             elif stype in ("gw", "snmx", "snmx gateway", "gateway", "gateaway"):
                 gw_count += 1
+            elif _is_water_level_sensor(s):
+                wl_count += 1
+        # The bridge API lists the sensors of each site, not the SeniMax
+        # gateway they report through, so counting gateway-typed sensors
+        # gave 0 for every bridge. One site is one gateway.
+        gw_count = max(gw_count, len({s.get("site_id") for s in sensors if s.get("site_id")}))
 
     print(f"     DEBUG sensors section: strain={strain_count} accel={accel_count} gw={gw_count} total_sensors={len(sensors) if sensors else 0}")
 
@@ -1744,10 +1905,19 @@ def add_data_devices_section_to_docx(
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
 
-    p = doc.add_paragraph(
-        f"Στη {bridge_display} χρησιμοποιήθηκαν {mb_text} MB κυψελοειδών δεδομένων κατά τη διάρκεια "
-        f"της περιόδου παρακολούθησης μεταξύ {start_text} και {end_text} UTC."
-    )
+    # The bridge name goes in brackets: a fixed article in front of it
+    # ("Στη Φόνισσα 1", "Στη Γεφύρι ...") is wrong for most names.
+    name_text = f" ({bridge_display})" if bridge_display else ""
+    if data_usage_mb:
+        p = doc.add_paragraph(
+            f"Κατά την περίοδο παρακολούθησης μεταξύ {start_text} και {end_text} UTC "
+            f"χρησιμοποιήθηκαν {mb_text} MB κυψελοειδών δεδομένων{name_text}."
+        )
+    else:
+        p = doc.add_paragraph(
+            f"Η κατανάλωση κυψελοειδών δεδομένων για την περίοδο παρακολούθησης μεταξύ "
+            f"{start_text} και {end_text} UTC{name_text} δεν ήταν διαθέσιμη κατά τη σύνταξη της αναφοράς."
+        )
     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     for run in p.runs:
         run.font.size = Pt(11)
@@ -1779,7 +1949,7 @@ def add_data_devices_section_to_docx(
         ("SenSpot™ Wireless 1D/3D Vibration", str(accel_count)),
         ("SenSpot™ Wireless Strain Gauge (Event Detection)", str(strain_count)),
         ("SeniMax™ Cellular Gateway", str(gw_count)),
-    ]:
+    ] + ([("Αισθητήρας στάθμης υδάτων", str(wl_count))] if wl_count else []):
         row_cells = table.add_row().cells
         row_cells[0].text = label
         row_cells[1].text = count
@@ -1847,7 +2017,7 @@ def add_influence_lines_section_to_docx(
         text = text.strip().lstrip("\ufeff")
         return re.sub(r"\s+", " ", text).strip()
 
-    figure_num = 1
+    figure_num = 0
     for line_key in sorted(influence_lines.keys()):
         line = influence_lines[line_key]
         if not isinstance(line, dict):
@@ -1875,6 +2045,7 @@ def add_influence_lines_section_to_docx(
             p.add_run("[Η εικόνα δεν είναι διαθέσιμη]")
 
         if report_text:
+            figure_num = _next_figure_number(counter, figure_num)
             caption_text = re.sub(
                 r"Σχήμα\s+Χ",
                 f"Σχήμα {figure_num}",
@@ -1893,8 +2064,6 @@ def add_influence_lines_section_to_docx(
             doc.add_paragraph()
 
         doc.add_paragraph()
-
-        figure_num += 1
 
     # Add page break after section
     add_page_break(doc)
@@ -1915,7 +2084,7 @@ def add_battery_section_to_docx(
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
-    run = p.add_run(f"{bridge_number}.4.2 Σύνοψη κατάστασης μπαταρίας")
+    run = p.add_run(f"{bridge_number}.4.{counter.next_status_section() if counter else 2} Σύνοψη κατάστασης μπαταρίας")
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
 
@@ -1978,7 +2147,7 @@ def add_battery_section_to_docx(
                 else:
                     voltage = "—"
                     status = "N/A"
-                    comments = result.get("error", "Σφάλμα ελέγχου")
+                    comments = _check_failure_text(result)
                     latest_time = ""
             else:
                 voltage = ""
@@ -1986,11 +2155,7 @@ def add_battery_section_to_docx(
                 comments = "Δεν υπάρχει device_id"
                 latest_time = ""
 
-            # Use pilot finish date at 14:00
-            if pilot_finish:
-                latest_time = _format_date_el(pilot_finish) + " 14:00"
-            else:
-                latest_time = _format_date_el(latest_time) or datetime.now().strftime("%d/%m/%Y 14:00")
+            latest_time = _format_measurement_time(latest_time)
 
             # Fallback to device_id if sensor_name is still empty
             if not sensor_name:
@@ -2038,7 +2203,7 @@ def add_signal_section_to_docx(
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
-    run = p.add_run(f"{bridge_number}.4.3 Ποιότητα σήματος")
+    run = p.add_run(f"{bridge_number}.4.{counter.next_status_section() if counter else 3} Ποιότητα σήματος")
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
 
@@ -2096,7 +2261,7 @@ def add_signal_section_to_docx(
                 else:
                     rssi = ""
                     status = "N/A"
-                    comments = result.get("error", "Σφάλμα ελέγχου")
+                    comments = _check_failure_text(result)
                     latest_time = ""
             else:
                 rssi = ""
@@ -2150,6 +2315,7 @@ def add_strain_section_to_docx(
     strain_14h: dict | None = None,
     precomputed: dict | None = None,
     pilot_finish: str = "",
+    fetch_failed: list | None = None,
 ) -> None:
     """Append section 1.4.4 (strain quality table) at end of document body.
     Only processes sensors with type 'strain' (SG sensors).
@@ -2162,7 +2328,7 @@ def add_strain_section_to_docx(
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
-    run = p.add_run(f"{bridge_number}.4.4 Ποιότητα μετρήσεων παραμόρφωσης")
+    run = p.add_run(f"{bridge_number}.4.{counter.next_status_section() if counter else 4} Ποιότητα μετρήσεων παραμόρφωσης")
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
 
@@ -2218,8 +2384,18 @@ def add_strain_section_to_docx(
                     latest_time = v14.get("timestamp", "")
                     status = "Καλή"
                     comments = f"Μέτρηση 14:00 (compensated)"
+                elif use_14h:
+                    # Values come from the fetched series and this sensor has none:
+                    # say whether its fetch failed or the series is simply empty.
+                    strain_value = ""
+                    status = "N/A"
+                    latest_time = ""
+                    if sensor_name in (fetch_failed or []):
+                        comments = "Η λήψη δεδομένων από τον διακομιστή απέτυχε"
+                    else:
+                        comments = "Δεν υπάρχει μέτρηση την τελευταία ημέρα της περιόδου"
                 else:
-                    result = strain_results.get(device_id, {}) if not use_14h else {}
+                    result = strain_results.get(device_id, {})
                     if result.get("ok"):
                         strain_value = result.get("metrics", {}).get("Strain", "")
                         status = "Καλή"
@@ -2230,7 +2406,7 @@ def add_strain_section_to_docx(
                     else:
                         strain_value = ""
                         status = "N/A"
-                        comments = result.get("error", "Σφάλμα ελέγχου")
+                        comments = _check_failure_text(result)
                         latest_time = ""
             else:
                 strain_value = ""
@@ -2238,11 +2414,7 @@ def add_strain_section_to_docx(
                 comments = "Δεν υπάρχει device_id"
                 latest_time = ""
 
-            # Use pilot finish date at 14:00
-            if pilot_finish:
-                latest_time = _format_date_el(pilot_finish) + " 14:00"
-            else:
-                latest_time = _format_date_el(latest_time) or datetime.now().strftime("%d/%m/%Y 14:00")
+            latest_time = _format_measurement_time(latest_time)
 
             # Fallback to device_id if sensor_name is still empty
             if not sensor_name:
@@ -2289,6 +2461,7 @@ def add_hpa_section_to_docx(
     hpa_14h: dict | None = None,
     precomputed: dict | None = None,
     pilot_finish: str = "",
+    fetch_failed: list | None = None,
 ) -> None:
     """Append section 1.4.5 (HPA/accelerometer quality table) at end of document body.
     Only processes sensors with type 'Accelerometer' (AC sensors).
@@ -2301,7 +2474,7 @@ def add_hpa_section_to_docx(
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
-    run = p.add_run(f"{bridge_number}.4.5 Ποιότητα μετρήσεων επιτάχυνσης")
+    run = p.add_run(f"{bridge_number}.4.{counter.next_status_section() if counter else 5} Ποιότητα μετρήσεων επιτάχυνσης")
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
 
@@ -2357,8 +2530,18 @@ def add_hpa_section_to_docx(
                     latest_time = v14.get("timestamp", "")
                     status = "Καλή"
                     comments = f"Μέτρηση 14:00 (raw)"
+                elif use_14h:
+                    # Values come from the fetched series and this sensor has none:
+                    # say whether its fetch failed or the series is simply empty.
+                    hpa_value = ""
+                    status = "N/A"
+                    latest_time = ""
+                    if sensor_name in (fetch_failed or []):
+                        comments = "Η λήψη δεδομένων από τον διακομιστή απέτυχε"
+                    else:
+                        comments = "Δεν υπάρχει μέτρηση την τελευταία ημέρα της περιόδου"
                 else:
-                    result = hpa_results.get(device_id, {}) if not use_14h else {}
+                    result = hpa_results.get(device_id, {})
                     if result.get("ok"):
                         hpa_value = result.get("metrics", {}).get("HPA", "")
                         status = "Καλή"
@@ -2369,7 +2552,7 @@ def add_hpa_section_to_docx(
                     else:
                         hpa_value = ""
                         status = "N/A"
-                        comments = result.get("error", "Σφάλμα ελέγχου")
+                        comments = _check_failure_text(result)
                         latest_time = ""
             else:
                 hpa_value = ""
@@ -2377,11 +2560,7 @@ def add_hpa_section_to_docx(
                 comments = "Δεν υπάρχει device_id"
                 latest_time = ""
 
-            # Use pilot finish date at 14:00
-            if pilot_finish:
-                latest_time = _format_date_el(pilot_finish) + " 14:00"
-            else:
-                latest_time = _format_date_el(latest_time) or datetime.now().strftime("%d/%m/%Y 14:00")
+            latest_time = _format_measurement_time(latest_time)
 
             # Fallback to device_id if sensor_name is still empty
             if not sensor_name:
@@ -2441,7 +2620,7 @@ def add_charge_section_to_docx(
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
-    run = p.add_run(f"{bridge_number}.4.6 Σύνοψη ρεύματος φόρτισης")
+    run = p.add_run(f"{bridge_number}.4.{counter.next_status_section() if counter else 6} Σύνοψη ρεύματος φόρτισης")
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
 
@@ -2498,7 +2677,7 @@ def add_charge_section_to_docx(
             else:
                 charge_value = ""
                 status = "N/A"
-                comments = result.get("error", "Σφάλμα ελέγχου")
+                comments = _check_failure_text(result)
                 latest_time = ""
         else:
             charge_value = ""
@@ -2506,11 +2685,7 @@ def add_charge_section_to_docx(
             comments = "Δεν υπάρχει device_id"
             latest_time = ""
 
-        # Use pilot finish date if no specific timestamp available
-        if not latest_time:
-            latest_time = _format_date_el(pilot_finish) or datetime.now().strftime("%d/%m/%Y")
-        else:
-            latest_time = _format_date_el(latest_time)
+        latest_time = _format_measurement_time(latest_time)
 
         # Fallback to device_id if sensor_name is still empty
         if not sensor_name:
@@ -2570,7 +2745,7 @@ def add_wls_section_to_docx(
 
     p = doc.add_paragraph()
     p.style = "Heading 5"
-    run = p.add_run(f"{bridge_number}.4.7 Αισθητήρες στάθμης υδάτων")
+    run = p.add_run(f"{bridge_number}.4.{counter.next_status_section() if counter else 7} Αισθητήρες στάθμης υδάτων")
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
 
@@ -2629,7 +2804,7 @@ def add_wls_section_to_docx(
                 water_level = ""
                 latest = ""
                 status = "N/A"
-                comments = result.get("error", "Σφάλμα ελέγχου")
+                comments = _check_failure_text(result)
                 latest_time = ""
         else:
             water_level = ""
@@ -2638,11 +2813,7 @@ def add_wls_section_to_docx(
             comments = "Δεν υπάρχει device_id"
             latest_time = ""
 
-        # Use pilot finish date if no specific timestamp available
-        if not latest_time:
-            latest_time = _format_date_el(pilot_finish) or datetime.now().strftime("%d/%m/%Y")
-        else:
-            latest_time = _format_date_el(latest_time)
+        latest_time = _format_measurement_time(latest_time)
 
         # Fallback to device_id if sensor_name is still empty
         if not sensor_name:

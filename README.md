@@ -220,3 +220,33 @@ python region_report.py --bridges bridges.txt --template template.docx
   rule lives in the Bimonthly, TER and Monthly projects.
 - Generated reports, charts, logs, batch splits and secrets are not tracked by git (see `.gitignore`)
 - `secrets/.env` is required locally for API access (see Secrets above)
+- **Each run starts from an empty `graphs/<bridge>/`.** The sections pick up charts and
+  statistics from that folder by file pattern, so the charts, `*_stats.csv` files and event
+  plots of the previous run are deleted before anything is fetched. Left in place, they went
+  into the new report unmarked whenever a fetch failed or the period changed. The data
+  itself is not lost: it is in the block cache, and a rerun rebuilds the charts from there.
+- **A failed fetch is reported as a failed fetch.** A sensor left without data because the
+  server did not answer (error, timeout, no API key) is tracked separately from a sensor the
+  server answered for with nothing (`sensor_data.process_all_sensor_data` returns the names
+  under `fetch_failed`). An empty section then says the data were not available when the
+  report was written, a table missing some sensors names them underneath, and the status
+  tables give the reason a check gave no verdict in words instead of the upstream error.
+- **The status tables show each reading's own time**, or "—" when there is none, instead of
+  the last day of the period at 14:00 on every row.
+- **The last column of the summary tables is "Διακύμανση (μέγ. − ελάχ.)"**: maximum minus
+  minimum over the whole period, which is what it always held under the former name
+  "Ημερήσια διακύμανση".
+- **The strain charts of the main text are the four sensors with the largest variation**,
+  `|max − min|` in με over the period (`main._strain_selection`), not the four
+  with the largest absolute reading, which ranked the gauges by their zero offset. The text
+  states how many sensors have data ("από τους Χ αισθητήρες παρουσιάζονται ενδεικτικά οι
+  τέσσερις με τη μεγαλύτερη διακύμανση").
+- **Acceleration is cleaned before statistics, charts and events** (`sensor_data._clean_accel`;
+  constants `ACCEL_SETTLING_HOURS`, `ACCEL_SATURATION_MG`, `ACCEL_FLAT_STD_MG`): the first 48 h
+  after the installation date are set aside, readings at the sensor's range limit (±1950 mg)
+  are dropped, and an axis whose reading does not vary is left out with a note under the table.
+- **Acceleration events are only what the RMS detection finds.** The fallbacks that cut windows
+  by sample count are no longer used; when no event clears the threshold the report says so.
+- **Data consumption has no fallback figure.** When the MySQL reading is not available the
+  report says so; the "(est.)" value it used to print was the size of this program's own API
+  downloads, not the gateways' cellular consumption.

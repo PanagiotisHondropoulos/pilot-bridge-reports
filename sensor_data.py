@@ -168,6 +168,21 @@ def _v3_response(sid: str, did: str, df_code: str, t_start: str, t_end: str,
                                       downsample=downsample)
 
 
+try:  # give-ups are counted by the shared batch module
+    from report_batch import gave_up_count as _gave_up_count
+except ImportError:  # pragma: no cover
+    def _gave_up_count() -> int:
+        return 0
+
+
+def _api_configured() -> bool:
+    try:
+        import resensys_v3
+        return bool(resensys_v3.API_KEY or os.getenv("API_KEY") or API_KEY)
+    except Exception:
+        return bool(os.getenv("API_KEY") or API_KEY)
+
+
 def _fetch_strain_data(sid: str, did: str, t_start: str, t_end: str) -> dict:
     return _v3_response(sid, did, "32000", t_start, t_end, "H1")
 
@@ -593,6 +608,43 @@ except ImportError:
 from rms_event_detection import detect_events
 
 
+# --- Acceleration cleaning, applied before statistics, charts and events ---
+# Hours after installation whose readings are set aside (mounting, levelling
+# and configuration of the sensor, not the bridge).
+ACCEL_SETTLING_HOURS = 48
+# |reading| at or beyond this is the sensor's range limit (about ±2 g), i.e.
+# a clipped spike rather than a measured acceleration.
+ACCEL_SATURATION_MG = 1950.0
+# An axis whose readings vary less than this over the whole period is stuck
+# or inactive: it is reported as having no valid signal instead of plotted.
+ACCEL_FLAT_STD_MG = 0.05
+
+
+def _clean_accel(df: pd.DataFrame, installed: str = "") -> tuple[pd.DataFrame, dict]:
+    """(cleaned frame, what was done). `installed` is the sensor's
+    installation date ('YYYY-MM-DD', site-local); '' skips the settling cut.
+    info["invalid"] is a reason string when the axis has no usable signal."""
+    info = {"settling": 0, "saturated": 0, "invalid": ""}
+    out = df
+    if installed:
+        try:
+            cutoff = (pd.Timestamp(str(installed)[:10]).tz_localize("Europe/Athens")
+                      + pd.Timedelta(hours=ACCEL_SETTLING_HOURS)).tz_convert("UTC")
+            keep = out["Time"] >= cutoff
+            info["settling"] = int((~keep).sum())
+            out = out[keep]
+        except Exception as exc:
+            print(f"    ! settling cut skipped ({exc})")
+    clipped = out["Value"].abs() >= ACCEL_SATURATION_MG
+    info["saturated"] = int(clipped.sum())
+    out = out[~clipped].reset_index(drop=True)
+    if out.empty:
+        info["invalid"] = "empty"
+    elif len(out) < 10 or float(out["Value"].std()) < ACCEL_FLAT_STD_MG:
+        info["invalid"] = "flat"
+    return out, info
+
+
 def _segment_events_from_df(df: pd.DataFrame):
     if not _HAS_SEGMENTER:
         return []
@@ -628,12 +680,18 @@ def process_strain_data(
     graphs_dir: Path,
     pilot_start: str,
     pilot_end: str,
+    failures: list | None = None,
 ) -> tuple[Path | None, Path | None, dict]:
     """
     Fetch strain + temperature data via REST API for all SG sensors,
     produce all charts and CSVs.
 
     Returns: (strain_stats_csv, temp_stats_csv, strain_14h_values)
+
+    `failures`, when given, receives the name of every sensor that has no
+    strain series because its fetch failed (server error, timeout, no API
+    key) -- as opposed to a sensor the server answered for with no data.
+    The report words the two cases differently.
     """
     strain_sensors = [s for s in sensors if "strain" in (s.get("type") or "").lower()]
     if not strain_sensors:
@@ -669,6 +727,8 @@ def process_strain_data(
         from concurrent.futures import ThreadPoolExecutor, as_completed
         strain_resp = None
         temp_resp = None
+        gave_up_before = _gave_up_count()
+        fetch_error = not _api_configured()
         with ThreadPoolExecutor(max_workers=2) as ex:
             futures = {
                 ex.submit(_fetch_strain_data, sid, did, t_start, t_end): "strain",
@@ -684,14 +744,18 @@ def process_strain_data(
                         temp_resp = result
                 except Exception as e:
                     print(f"    ! {key} fetch failed for {name}: {e}")
-
-        if strain_resp is None and temp_resp is None:
-            continue
+                    fetch_error = True
+        fetch_error = fetch_error or _gave_up_count() > gave_up_before
 
         # --- Parse strain data ---
-        s_list = _extract_xy(strain_resp, time_key="Time")
+        s_list = _extract_xy(strain_resp, time_key="Time") if strain_resp is not None else []
         if not s_list:
-            print(f"    ! No strain data for {name}")
+            if fetch_error:
+                print(f"    ! Strain fetch FAILED for {name} (not the same as no data)")
+                if failures is not None:
+                    failures.append(name)
+            else:
+                print(f"    ! No strain data for {name}")
             continue
         s_df = pd.DataFrame(s_list[0], columns=["ts_sec", "value"])
         s_df["ts_sec"] = pd.to_numeric(s_df["ts_sec"], errors="coerce")
@@ -719,11 +783,14 @@ def process_strain_data(
                 print(f"    ! nothing left after cleaning for {name}")
 
         # --- Parse temperature data ---
-        t_list = _extract_xy(temp_resp, time_key="Time")
+        # A gauge whose temperature series is missing keeps its strain chart
+        # and table row; only the temperature chart and the thermal
+        # compensation, which need that series, are left out. Skipping the
+        # sensor here dropped it from the report altogether.
+        t_list = _extract_xy(temp_resp, time_key="Time") if temp_resp is not None else []
         if not t_list:
-            print(f"    ! No temperature data for {name}")
-            continue
-        t_df = pd.DataFrame(t_list[0], columns=["ts_sec", "value"])
+            print(f"    ! No temperature data for {name}: strain reported without thermal compensation")
+        t_df = pd.DataFrame(t_list[0] if t_list else [], columns=["ts_sec", "value"])
         t_df["ts_sec"] = pd.to_numeric(t_df["ts_sec"], errors="coerce")
         t_df["value"] = pd.to_numeric(t_df["value"], errors="coerce")
         t_df = t_df.dropna().sort_values("ts_sec")
@@ -745,7 +812,7 @@ def process_strain_data(
                 "Αισθητήρας": name, "Μέσος όρος (με)": round(mean_val, 3),
                 "Ελάχιστη τιμή (με)": round(min_val, 3),
                 "Μέγιστη τιμή (με)": round(max_val, 3),
-                "Ημερήσια διακύμανση": round(daily_var, 3),
+                "Διακύμανση (μέγ. − ελάχ.) (με)": round(daily_var, 3),
             })
 
         # --- Temperature chart ---
@@ -766,7 +833,7 @@ def process_strain_data(
                 "Αισθητήρας": name, "Μέσος όρος (°C)": round(mean_t, 3),
                 "Ελάχιστη τιμή (°C)": round(min_t, 3),
                 "Μέγιστη τιμή (°C)": round(max_t, 3),
-                "Ημερήσια διακύμανση (°C)": round(daily_var_t, 3),
+                "Διακύμανση (μέγ. − ελάχ.) (°C)": round(daily_var_t, 3),
             })
 
         # --- Temperature compensation + comp chart ---
@@ -829,6 +896,8 @@ def process_accel_data(
     graphs_dir: Path,
     pilot_start: str,
     pilot_end: str,
+    failures: list | None = None,
+    notes: list | None = None,
 ) -> tuple[Path | None, dict]:
     """
     Fetch HPA-X/Y/Z data via REST API for all AC sensors,
@@ -869,6 +938,8 @@ def process_accel_data(
         axes = ("HPA-X", "HPA-Y", "HPA-Z")
         # Fetch all 3 axes in parallel
         axis_results: dict[str, pd.DataFrame | None] = {}
+        gave_up_before = _gave_up_count()
+        fetch_error = not _api_configured()
         with ThreadPoolExecutor(max_workers=3) as ex:
             futures = {
                 ex.submit(_fetch_hpa_data, sid, did, t_start, t_end, axis): axis
@@ -885,10 +956,33 @@ def process_accel_data(
                 except Exception as e:
                     print(f"    ! {axis} fetch failed for {name}: {e}")
                     axis_results[axis] = None
+                    fetch_error = True
+        fetch_error = fetch_error or _gave_up_count() > gave_up_before
+        # No axis came back and a fetch failed: a failed sensor, not a silent one.
+        if fetch_error and all(df is None or df.empty for df in axis_results.values()):
+            print(f"    ! Acceleration fetch FAILED for {name} (not the same as no data)")
+            if failures is not None:
+                failures.append(name)
 
         for axis in axes:
             df = axis_results.get(axis)
             if df is None or df.empty:
+                continue
+
+            # Clean before anything is computed from the series: the first
+            # hours after installation and clipped spikes are set aside,
+            # and an axis left without a varying signal is not presented.
+            df, cleaning = _clean_accel(df, str(sensor.get("Pilot_Date_Start") or ""))
+            if cleaning["settling"] or cleaning["saturated"]:
+                print(f"    {name} {axis}: set aside {cleaning['settling']} reading(s) of the first "
+                      f"{ACCEL_SETTLING_HOURS} h and {cleaning['saturated']} at the range limit")
+            if cleaning["invalid"]:
+                reason = ("σταθερή τιμή σε όλη την περίοδο" if cleaning["invalid"] == "flat"
+                          else "δεν απέμειναν έγκυρες μετρήσεις")
+                print(f"    ! {name} {axis}: no valid signal ({cleaning['invalid']})")
+                if notes is not None:
+                    notes.append(f"Σημείωση: ο άξονας {axis} του αισθητήρα {_shorten_sensor_name(name)} "
+                                 f"δεν έδωσε έγκυρο σήμα ({reason}) και δεν παρουσιάζεται.")
                 continue
 
             mean_val = df["Value"].mean()
@@ -901,7 +995,7 @@ def process_accel_data(
                 "Μέσος όρος (mg)": round(mean_val, 2),
                 "Ελάχιστη τιμή (mg)": round(min_val, 2),
                 "Μέγιστη τιμή (mg)": round(max_val, 2),
-                "Ημερήσια διακύμανση": round(daily_var, 2),
+                "Διακύμανση (μέγ. − ελάχ.) (mg)": round(daily_var, 2),
             })
 
             axis_tag = axis.replace("-", "").lower()
@@ -909,16 +1003,13 @@ def process_accel_data(
             # Basic accel chart
             _create_accel_chart(df, name, axis, str(graphs_dir / f"{name}_{axis_tag}_acceleration.png"))
 
-            # Highrate charts: the GUI's RMS "Detect events" first (shared
-            # module rms_event_detection, identical to the Bimonthly copy,
-            # which also owns every parameter), then the old fallbacks.
-            # detect_events returns [] when nothing clears its thresholds,
-            # which is the honest answer for a quiet day; the fallbacks
-            # below always return something, so the log says which ran.
+            # Event charts: only what the GUI's RMS "Detect events" finds
+            # (shared module rms_event_detection, which owns every
+            # parameter). When nothing clears its thresholds there are no
+            # event charts and the report says so. The former fallbacks cut
+            # windows by sample count, so a "event" spanned hours or days
+            # of sparse wake-up bursts joined by lines.
             rms_events = detect_events(df)
-            events = [] if rms_events else _segment_events_from_df(df)
-            if not rms_events:
-                print("    RMS detection: no event cleared the threshold; using fallback segmentation")
             if rms_events:
                 rms_events = rms_events[:_MAX_EVENTS]
                 rms_events.sort(key=lambda w: w["Time"].iloc[0])
@@ -926,22 +1017,8 @@ def process_accel_data(
                 for i, win_df in enumerate(rms_events):
                     _create_highrate_chart(win_df, name, axis,
                                           str(graphs_dir / f"{name}_{axis_tag}_evt{i:03d}_accel_highrate.png"))
-            elif events:
-                events_ranked = sorted(events, key=lambda e: float(np.max(np.abs(e.data))), reverse=True)[:_MAX_EVENTS]
-                events_ranked.sort(key=lambda e: e.start_time)
-                for i, evt in enumerate(events_ranked):
-                    mask = (df["Time"] >= evt.start_time) & (df["Time"] <= evt.end_time)
-                    evt_df = df[mask].copy()
-                    if evt_df.empty:
-                        continue
-                    _create_highrate_chart(evt_df, name, axis,
-                                          str(graphs_dir / f"{name}_{axis_tag}_evt{i:03d}_accel_highrate.png"))
             else:
-                half_w = max(50, min(1000, len(df) // 20))
-                peak_windows = _top_peak_windows(df, n=_MAX_EVENTS, half_window=half_w)
-                for i, win_df in enumerate(peak_windows):
-                    _create_highrate_chart(win_df, name, axis,
-                                          str(graphs_dir / f"{name}_{axis_tag}_evt{i:03d}_accel_highrate.png"))
+                print("    RMS detection: no event cleared the threshold; no event charts")
 
             # 14:00 HPA-Z value extraction
             if axis == "HPA-Z" and name not in near_14h:
@@ -998,20 +1075,26 @@ def process_all_sensor_data(
 
     Returns dict with keys:
         pilot_start, pilot_finish, strain_csv, temp_csv, accel_csv,
-        strain_14h, hpa_14h
+        strain_14h, hpa_14h, fetch_failed
     """
     if pilot_start is None or pilot_end is None:
         pilot_start, pilot_end = get_pilot_dates(sensors)
 
     print(f"  Pilot dates: {pilot_start} -> {pilot_end}")
 
+    strain_failed: list = []
+    accel_failed: list = []
     strain_csv, temp_csv, strain_14h = process_strain_data(
-        sensors, graphs_dir, pilot_start, pilot_end
+        sensors, graphs_dir, pilot_start, pilot_end, failures=strain_failed
     )
 
+    accel_notes: list = []
     accel_csv, hpa_14h = process_accel_data(
-        sensors, graphs_dir, pilot_start, pilot_end
+        sensors, graphs_dir, pilot_start, pilot_end, failures=accel_failed, notes=accel_notes
     )
+    if strain_failed or accel_failed:
+        print(f"  Fetch failed for {len(strain_failed)} strain and "
+              f"{len(accel_failed)} acceleration sensor(s)")
 
     return {
         "pilot_start": pilot_start,
@@ -1021,4 +1104,8 @@ def process_all_sensor_data(
         "accel_csv": accel_csv,
         "strain_14h": strain_14h or {},
         "hpa_14h": hpa_14h or {},
+        # Sensors left without data by a failed fetch, per family.
+        "fetch_failed": {"strain": strain_failed, "accel": accel_failed},
+        # Sentences for the report about axes left out for lack of a valid signal.
+        "accel_notes": accel_notes,
     }
