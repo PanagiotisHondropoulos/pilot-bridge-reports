@@ -123,8 +123,11 @@ def _gui_credentials() -> dict:
 API_SERVER = (os.getenv("RESENSYS_API_SERVER") or "new").strip().lower()
 if API_SERVER == "new":
     _gui = _gui_credentials()
-    API_ROOT = ((os.getenv("RESENSYS_API_ROOT_NEW") or "").strip()
-                or str(_gui.get("API_ROOT_NEW") or "").strip() or NEW_API_ROOT_DEFAULT)
+    # A base URL (…/staging, as Edit Credentials stores it) or a full root
+    # (…/staging/api/v3): the v3 routes are under /api/v3 either way.
+    _root = ((os.getenv("RESENSYS_API_ROOT_NEW") or "").strip()
+             or str(_gui.get("API_ROOT_NEW") or "").strip()).rstrip("/")
+    API_ROOT = (_root if _root.endswith("/api/v3") else _root + "/api/v3") if _root else NEW_API_ROOT_DEFAULT
     _new_key = (os.getenv("API_KEY_NEW") or "").strip() or str(_gui.get("API_KEY_NEW") or "").strip()
     if _new_key:
         os.environ["API_KEY"] = _new_key
