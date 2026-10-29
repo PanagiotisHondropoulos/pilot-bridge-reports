@@ -253,19 +253,19 @@ python region_report.py --bridges bridges.txt --template template.docx
 
 ## Server: Old option / New option
 
-Two Resensys v3 servers can be used. **Old option** (the default) is the
-server used so far, `https://greece-api.resensys.cloud/api/v3`. **New option**
-is Resensys's read-only staging API,
+Two Resensys v3 servers can be used. **New option** (the default since
+30/10/2026) is Resensys's read-only staging API,
 `https://greece-api.resensys.cloud/staging/api/v3`, with its own key (sent in
-the same `X-API-Key` header).
+the same `X-API-Key` header). **Old option** is the server used until then,
+`https://greece-api.resensys.cloud/api/v3`.
 
 Run from the Smart Bridges GUI, the choice is made there (Settings ▸ Server)
 and passed to this project; nothing needs setting here. Run on its own:
 
 | Variable | Meaning |
 | --- | --- |
-| `RESENSYS_API_SERVER` | `new` selects the New option; unset or `old` keeps the old server |
-| `API_KEY_NEW` | the New option's key |
+| `RESENSYS_API_SERVER` | `old` selects the old server; unset or `new` uses the New option |
+| `API_KEY_NEW` | the New option's key; if unset, `API_KEY_NEW` from the GUI's `credentials.json`. With no key found anywhere the old server is used, with a warning |
 | `RESENSYS_API_ROOT_NEW` | optional: another New option root (default above) |
 | `RESENSYS_API_KEY_HEADER` | optional: the header the key is sent in (default `X-API-Key`) |
 

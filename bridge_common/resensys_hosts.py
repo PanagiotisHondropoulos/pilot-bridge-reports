@@ -90,15 +90,57 @@ NEW_API_ROOT_DEFAULT = "https://greece-api.resensys.cloud/staging/api/v3"
 # the new server with RESENSYS_API_SERVER=new, optionally
 # RESENSYS_API_ROOT_NEW, and API_KEY_NEW, which becomes the API_KEY every
 # caller reads.
-API_SERVER = (os.getenv("RESENSYS_API_SERVER") or "old").strip().lower()
+def _gui_credentials() -> dict:
+    """The Smart Bridges GUI's credentials.json, for a standalone run to
+    find the New option's root and key in: $RESENSYS_CREDENTIALS, else a
+    GUI_Smart_Bridges/credentials.json beside some parent folder of this
+    file, else the GUI's per-user folder. {} when there is none."""
+    import json
+    from pathlib import Path
+    here = Path(__file__).resolve()
+    candidates = []
+    if os.getenv("RESENSYS_CREDENTIALS"):
+        candidates.append(Path(os.environ["RESENSYS_CREDENTIALS"]))
+    candidates += [p / "GUI_Smart_Bridges" / "credentials.json" for p in here.parents]
+    candidates += [p / "credentials.json" for p in here.parents if p.name == "GUI_Smart_Bridges"]
+    if sys.platform == "darwin":
+        candidates.append(Path.home() / "Library/Application Support/SmartBridges/credentials.json")
+    elif sys.platform.startswith("win"):
+        candidates.append(Path(os.environ.get("APPDATA", Path.home())) / "SmartBridges/credentials.json")
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+# The New option is the default (30/10/2026); RESENSYS_API_SERVER=old keeps
+# the old server. The GUI always exports RESENSYS_API_SERVER, so a report it
+# launches follows its Settings choice whatever the default.
+API_SERVER = (os.getenv("RESENSYS_API_SERVER") or "new").strip().lower()
 if API_SERVER == "new":
-    API_ROOT = (os.getenv("RESENSYS_API_ROOT_NEW") or "").strip() or NEW_API_ROOT_DEFAULT
-    _new_key = (os.getenv("API_KEY_NEW") or "").strip()
+    _gui = _gui_credentials()
+    API_ROOT = ((os.getenv("RESENSYS_API_ROOT_NEW") or "").strip()
+                or str(_gui.get("API_ROOT_NEW") or "").strip() or NEW_API_ROOT_DEFAULT)
+    _new_key = (os.getenv("API_KEY_NEW") or "").strip() or str(_gui.get("API_KEY_NEW") or "").strip()
     if _new_key:
         os.environ["API_KEY"] = _new_key
-    os.environ.setdefault("RESENSYS_API_ROOT", API_ROOT)
-    os.environ.setdefault("RESENSYS_API_V3_URL", API_ROOT)
-else:
+        os.environ["RESENSYS_API_ROOT"] = API_ROOT
+        os.environ["RESENSYS_API_V3_URL"] = API_ROOT
+        _header = str(_gui.get("API_KEY_HEADER_NEW") or "").strip()
+        if _header and not os.environ.get("RESENSYS_API_KEY_HEADER"):
+            os.environ["RESENSYS_API_KEY_HEADER"] = _header
+    else:
+        # No key for it anywhere: say so and stay on the old server rather
+        # than send the old key to the staging API, which refuses it.
+        print("[resensys_hosts] The New option server is the default, but no key for it "
+              "was found (API_KEY_NEW, or API_KEY_NEW in the GUI's credentials.json); "
+              "using the old server.", file=sys.stderr)
+        API_SERVER = "old"
+if API_SERVER != "new":
     API_ROOT = os.getenv("RESENSYS_API_ROOT") or _DEFAULT_API_ROOT
     if API_ROOT != _DEFAULT_API_ROOT:
         _warn_if_not_greek(API_ROOT, "RESENSYS_API_ROOT")
@@ -227,4 +269,16 @@ def server_env(creds: dict | None = None) -> dict[str, str]:
     header = (creds.get("API_KEY_HEADER") or "").strip()
     if header:
         env["RESENSYS_API_KEY_HEADER"] = header
+    # Which server, stated explicitly, so a generator's own default never
+    # overrides the GUI's choice; for the New option also the variables a
+    # standalone run would use, so the hosts module above resolves to the
+    # same root and key the GUI is using.
+    server = str(creds.get("API_SERVER") or "").strip().lower()
+    if server in ("new", "old"):
+        env["RESENSYS_API_SERVER"] = server
+        if server == "new":
+            env["RESENSYS_API_ROOT_NEW"] = api_root
+            key = (creds.get("API_KEY") or "").strip()
+            if key:
+                env["API_KEY_NEW"] = key
     return env
