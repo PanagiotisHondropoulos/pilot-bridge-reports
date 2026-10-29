@@ -81,9 +81,27 @@ def _warn_if_not_greek(value: str, env_var: str) -> str:
 
 # v3 REST API (X-API-Key auth) -- the *_status endpoints and data_acquire.
 _DEFAULT_API_ROOT = "https://greece-api.resensys.cloud/api/v3"
-API_ROOT = os.getenv("RESENSYS_API_ROOT") or _DEFAULT_API_ROOT
-if API_ROOT != _DEFAULT_API_ROOT:
-    _warn_if_not_greek(API_ROOT, "RESENSYS_API_ROOT")
+# The second server, «New option» in the GUI's Settings ▸ Server: Resensys's
+# read-only staging API, same routes under /api/v3, its own key.
+NEW_API_ROOT_DEFAULT = "https://greece-api.resensys.cloud/staging/api/v3"
+# Which server a STANDALONE run uses (29/10/2026). Run from the GUI nothing
+# here applies: the GUI exports the chosen server's root and key as
+# RESENSYS_API_ROOT / API_KEY (server_env below). On its own, a script picks
+# the new server with RESENSYS_API_SERVER=new, optionally
+# RESENSYS_API_ROOT_NEW, and API_KEY_NEW, which becomes the API_KEY every
+# caller reads.
+API_SERVER = (os.getenv("RESENSYS_API_SERVER") or "old").strip().lower()
+if API_SERVER == "new":
+    API_ROOT = (os.getenv("RESENSYS_API_ROOT_NEW") or "").strip() or NEW_API_ROOT_DEFAULT
+    _new_key = (os.getenv("API_KEY_NEW") or "").strip()
+    if _new_key:
+        os.environ["API_KEY"] = _new_key
+    os.environ.setdefault("RESENSYS_API_ROOT", API_ROOT)
+    os.environ.setdefault("RESENSYS_API_V3_URL", API_ROOT)
+else:
+    API_ROOT = os.getenv("RESENSYS_API_ROOT") or _DEFAULT_API_ROOT
+    if API_ROOT != _DEFAULT_API_ROOT:
+        _warn_if_not_greek(API_ROOT, "RESENSYS_API_ROOT")
 
 # Legacy web portal (session-cookie auth) -- /login, /ajax/plot_if_active/, ...
 _DEFAULT_PORTAL_HOST = "greece.resensys.cloud"
@@ -204,4 +222,9 @@ def server_env(creds: dict | None = None) -> dict[str, str]:
     }
     if bridges:
         env["BRIDGES_API_HOST"] = bridges
+    # The header the key goes in (resensys_v3.API_KEY_HEADER). Set by the
+    # GUI's effective_credentials for the server chosen in Settings.
+    header = (creds.get("API_KEY_HEADER") or "").strip()
+    if header:
+        env["RESENSYS_API_KEY_HEADER"] = header
     return env

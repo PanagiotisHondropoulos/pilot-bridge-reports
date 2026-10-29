@@ -250,3 +250,29 @@ python region_report.py --bridges bridges.txt --template template.docx
 - **Data consumption has no fallback figure.** When the MySQL reading is not available the
   report says so; the "(est.)" value it used to print was the size of this program's own API
   downloads, not the gateways' cellular consumption.
+
+## Server: Old option / New option
+
+Two Resensys v3 servers can be used. **Old option** (the default) is the
+server used so far, `https://greece-api.resensys.cloud/api/v3`. **New option**
+is Resensys's read-only staging API,
+`https://greece-api.resensys.cloud/staging/api/v3`, with its own key (sent in
+the same `X-API-Key` header).
+
+Run from the Smart Bridges GUI, the choice is made there (Settings ▸ Server)
+and passed to this project; nothing needs setting here. Run on its own:
+
+| Variable | Meaning |
+| --- | --- |
+| `RESENSYS_API_SERVER` | `new` selects the New option; unset or `old` keeps the old server |
+| `API_KEY_NEW` | the New option's key |
+| `RESENSYS_API_ROOT_NEW` | optional: another New option root (default above) |
+| `RESENSYS_API_KEY_HEADER` | optional: the header the key is sent in (default `X-API-Key`) |
+
+The switch is in `bridge_common/resensys_hosts.py`; with the New option selected,
+`API_KEY_NEW` replaces `API_KEY` for every caller.
+
+The staging base URL is `https://greece-api.resensys.cloud/staging`, but its
+v3 routes are under `/api/v3`; the bare `/staging/...` answers "This route is
+disabled". It is read-only, and it answers HTTP 500 (not 204 "no data") to a
+request whose window holds no samples.

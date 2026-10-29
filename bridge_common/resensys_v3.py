@@ -75,6 +75,10 @@ SITE_TZ_NAME = "Europe/Athens"
 
 API_KEY = ""
 API_V3_URL = ""
+# The header the key is sent in. X-API-Key on both Greek servers; settable
+# (configure, or RESENSYS_API_KEY_HEADER, which the GUI exports for report
+# runs) because the GUI's Settings ▸ Server lets the second server name it.
+API_KEY_HEADER = os.getenv("RESENSYS_API_KEY_HEADER", "").strip() or "X-API-Key"
 # Additional API roots to try, in order, if API_V3_URL never produces a
 # usable response for a block (timeouts, connection errors, 429, every
 # 5xx -- see _fetch_block).
@@ -211,7 +215,8 @@ def configure(api_key: str | None = None, api_root: str | None = None,
               cache_check_enabled: bool | None = None,
               alt_api_roots: list[str] | None = None,
               simple_fetcher: bool | None = None,
-              binary: bool | None = None) -> None:
+              binary: bool | None = None,
+              api_key_header: str | None = None) -> None:
     """Point this module at credentials and a cache directory.
 
     The GUI calls this with what its credentials.json holds and with TQR's
@@ -224,7 +229,9 @@ def configure(api_key: str | None = None, api_root: str | None = None,
     are dropped; the list otherwise replaces whatever was set before
     (never merged), so a caller that wants to clear it passes []."""
     global API_KEY, API_V3_URL, DATA_CACHE_DIR, DATA_CACHE_ENABLED, DATA_CACHE_CHECK_ENABLED, ALT_API_ROOTS
-    global SIMPLE_FETCHER, BINARY_TRANSFER
+    global SIMPLE_FETCHER, BINARY_TRANSFER, API_KEY_HEADER
+    if api_key_header is not None and str(api_key_header).strip():
+        API_KEY_HEADER = str(api_key_header).strip()
     if binary is not None:
         BINARY_TRANSFER = bool(binary)
     if simple_fetcher is not None:
@@ -813,7 +820,7 @@ def fetch_data_v3(
     if pending:
         session = _get_session()
         urls = [f"{root}/data_acquire" for root in _candidate_api_roots()]
-        headers = {"X-API-Key": API_KEY, "Content-Type": "application/json"}
+        headers = {API_KEY_HEADER: API_KEY, "Content-Type": "application/json"}
         workers = max(1, min(len(pending), api_rate_limiter.MAX_CONCURRENT_REQUESTS))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="block") as pool:
             futures = {
@@ -894,7 +901,7 @@ def simple_fetch(sid: str, did: str, df_code: str, start_unix: float, end_unix: 
     if not roots:
         raise RuntimeError("Resensys API root not configured")
     url = f"{roots[0]}/data_acquire"
-    headers = {"X-API-Key": API_KEY}
+    headers = {API_KEY_HEADER: API_KEY}
     chunk = SIMPLE_CHUNK_SECONDS_BURSTY if str(df_code) in SIMPLE_BURSTY_DFS else SIMPLE_CHUNK_SECONDS
     rows_all: list = []
     field_all = ""
