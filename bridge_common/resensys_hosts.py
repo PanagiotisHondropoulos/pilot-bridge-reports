@@ -276,6 +276,19 @@ def server_env(creds: dict | None = None) -> dict[str, str]:
     # overrides the GUI's choice; for the New server also the variables a
     # standalone run would use, so the hosts module above resolves to the
     # same root and key the GUI is using.
+    # The MySQL login (Edit Credentials ▸ MySQL…), under both names the
+    # generators read: Pilot's data-consumption table uses SQL_*, the
+    # Monthly generator DATABASE_USER / DATABASE_PASSWORD. They used to stop
+    # at the GUI's own Raw Endpoints window (30/10/2026). A blank field is
+    # not exported, so a generator's own secrets/.env still applies.
+    for _key, _names in (("SQL_HOST", ("SQL_HOST",)), ("SQL_PORT", ("SQL_PORT",)),
+                         ("SQL_DB", ("SQL_DB",)),
+                         ("SQL_USERNAME", ("SQL_USERNAME", "DATABASE_USER")),
+                         ("SQL_PASSWORD", ("SQL_PASSWORD", "DATABASE_PASSWORD"))):
+        _value = str(creds.get(_key) or "").strip()
+        if _value:
+            for _name in _names:
+                env[_name] = _value
     server = str(creds.get("API_SERVER") or "").strip().lower()
     if server in ("new", "old"):
         env["RESENSYS_API_SERVER"] = server
