@@ -81,7 +81,7 @@ def _warn_if_not_greek(value: str, env_var: str) -> str:
 
 # v3 REST API (X-API-Key auth) -- the *_status endpoints and data_acquire.
 _DEFAULT_API_ROOT = "https://greece-api.resensys.cloud/api/v3"
-# The second server, «New option» in the GUI's Settings ▸ Server: Resensys's
+# The second server, «New server» in the GUI's Settings ▸ Server: Resensys's
 # read-only staging API, same routes under /api/v3, its own key.
 NEW_API_ROOT_DEFAULT = "https://greece-api.resensys.cloud/staging/api/v3"
 # Which server a STANDALONE run uses (29/10/2026). Run from the GUI nothing
@@ -92,7 +92,7 @@ NEW_API_ROOT_DEFAULT = "https://greece-api.resensys.cloud/staging/api/v3"
 # caller reads.
 def _gui_credentials() -> dict:
     """The Smart Bridges GUI's credentials.json, for a standalone run to
-    find the New option's root and key in: $RESENSYS_CREDENTIALS, else a
+    find the New server's root and key in: $RESENSYS_CREDENTIALS, else a
     GUI_Smart_Bridges/credentials.json beside some parent folder of this
     file, else the GUI's per-user folder. {} when there is none."""
     import json
@@ -117,7 +117,7 @@ def _gui_credentials() -> dict:
     return {}
 
 
-# The New option is the default (30/10/2026); RESENSYS_API_SERVER=old keeps
+# The New server is the default (30/10/2026); RESENSYS_API_SERVER=old keeps
 # the old server. The GUI always exports RESENSYS_API_SERVER, so a report it
 # launches follows its Settings choice whatever the default.
 API_SERVER = (os.getenv("RESENSYS_API_SERVER") or "new").strip().lower()
@@ -136,7 +136,7 @@ if API_SERVER == "new":
     else:
         # No key for it anywhere: say so and stay on the old server rather
         # than send the old key to the staging API, which refuses it.
-        print("[resensys_hosts] The New option server is the default, but no key for it "
+        print("[resensys_hosts] The New server server is the default, but no key for it "
               "was found (API_KEY_NEW, or API_KEY_NEW in the GUI's credentials.json); "
               "using the old server.", file=sys.stderr)
         API_SERVER = "old"
@@ -270,7 +270,7 @@ def server_env(creds: dict | None = None) -> dict[str, str]:
     if header:
         env["RESENSYS_API_KEY_HEADER"] = header
     # Which server, stated explicitly, so a generator's own default never
-    # overrides the GUI's choice; for the New option also the variables a
+    # overrides the GUI's choice; for the New server also the variables a
     # standalone run would use, so the hosts module above resolves to the
     # same root and key the GUI is using.
     server = str(creds.get("API_SERVER") or "").strip().lower()

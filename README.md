@@ -251,12 +251,12 @@ python region_report.py --bridges bridges.txt --template template.docx
   report says so; the "(est.)" value it used to print was the size of this program's own API
   downloads, not the gateways' cellular consumption.
 
-## Server: Old option / New option
+## Server: Old server / New server
 
-Two Resensys v3 servers can be used. **New option** (the default since
+Two Resensys v3 servers can be used. **New server** (the default since
 30/10/2026) is Resensys's read-only staging API,
 `https://greece-api.resensys.cloud/staging/api/v3`, with its own key (sent in
-the same `X-API-Key` header). **Old option** is the server used until then,
+the same `X-API-Key` header). **Old server** is the server used until then,
 `https://greece-api.resensys.cloud/api/v3`.
 
 Run from the Smart Bridges GUI, the choice is made there (Settings ▸ Server)
@@ -264,12 +264,12 @@ and passed to this project; nothing needs setting here. Run on its own:
 
 | Variable | Meaning |
 | --- | --- |
-| `RESENSYS_API_SERVER` | `old` selects the old server; unset or `new` uses the New option |
-| `API_KEY_NEW` | the New option's key; if unset, `API_KEY_NEW` from the GUI's `credentials.json`. With no key found anywhere the old server is used, with a warning |
-| `RESENSYS_API_ROOT_NEW` | optional: another New option root (default above) |
+| `RESENSYS_API_SERVER` | `old` selects the old server; unset or `new` uses the New server |
+| `API_KEY_NEW` | the New server's key; if unset, `API_KEY_NEW` from the GUI's `credentials.json`. With no key found anywhere the old server is used, with a warning |
+| `RESENSYS_API_ROOT_NEW` | optional: another New server root (default above) |
 | `RESENSYS_API_KEY_HEADER` | optional: the header the key is sent in (default `X-API-Key`) |
 
-The switch is in `bridge_common/resensys_hosts.py`; with the New option selected,
+The switch is in `bridge_common/resensys_hosts.py`; with the New server selected,
 `API_KEY_NEW` replaces `API_KEY` for every caller.
 
 The staging base URL is `https://greece-api.resensys.cloud/staging`, but its
