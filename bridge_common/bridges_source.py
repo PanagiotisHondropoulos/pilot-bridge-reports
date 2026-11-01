@@ -16,7 +16,7 @@ goes to the server as before. So a bridge Globiled added after the last
 rebuild of the database still comes from the server.
 
 The choice: environment variable BRIDGES_DATA_SOURCE = "corrected" (default)
-or "globiled". The GUI sets it from Settings ▸ Δεδομένα γεφυρών, so the
+or "globiled". The GUI sets it from Settings ▸ Bridge data, so the
 reports it runs follow it; a generator run on its own uses the default.
 BRIDGES_DB_PATH points at another database file; otherwise it is found next
 to the projects (75 Software/bridge_common/bridges_db/bridges_db.json) or,
@@ -35,7 +35,7 @@ SOURCE_ENV = "BRIDGES_DATA_SOURCE"
 DB_ENV = "BRIDGES_DB_PATH"
 CORRECTED = "corrected"
 GLOBILED = "globiled"
-LABELS = {CORRECTED: "Διορθωμένη βάση", GLOBILED: "Server Globiled"}
+LABELS = {CORRECTED: "corrected database", GLOBILED: "Globiled server"}
 
 _LATIN_TO_GREEK = str.maketrans("ABEZHIKMNOPTYXo", "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο")
 _lock = threading.Lock()
