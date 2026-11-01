@@ -344,6 +344,18 @@ def fetch_bridge(code_name: str, timeout: int = 30) -> Dict[str, Any]:
     and MANUAL_PILOT_DATE_OVERRIDES to Pilot_Date_Start / Pilot_Date_Finish
     before returning, so downstream consumers see the corrected dates.
     """
+    # Our corrected copy of the database first (bridges_source: the Globiled
+    # API's dates are damaged since late October 2026); the overrides below
+    # still apply on top of it.
+    import bridges_source
+    corrected = bridges_source.query(code_name=code_name)
+    if corrected is not None:
+        _apply_monthly_date_overrides(corrected, code_name)
+        _apply_pilot_date_overrides(corrected, code_name)
+        return corrected
+    if bridges_source.use_corrected():
+        print(f"     ! {code_name} is not in the corrected bridge database — fetched from Globiled")
+
     resp = requests.get(API_URL, params={"code_name": code_name}, timeout=timeout)
 
     if resp.status_code == 404:

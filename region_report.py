@@ -117,9 +117,12 @@ def fetch_region_bridges(region_name: str, timeout: int = 30) -> tuple[list[str]
     Returns (list_of_code_names, region_meta_dict).
     region_meta_dict has keys like region_name_el_report, etc.
     """
-    resp = requests.get(REGION_API_URL, params={"region_code": region_name}, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
+    import bridges_source                     # corrected database first (bridge_common)
+    data = bridges_source.query(region_code=region_name)
+    if data is None:
+        resp = requests.get(REGION_API_URL, params={"region_code": region_name}, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
 
     code_names: list[str] = []
     region_meta: dict = {}
