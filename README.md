@@ -233,6 +233,12 @@ python region_report.py --bridges bridges.txt --template template.docx
   tables give the reason a check gave no verdict in words instead of the upstream error.
 - **The status tables show each reading's own time**, or "—" when there is none, instead of
   the last day of the period at 14:00 on every row.
+- **A bad verdict is printed as a bad verdict** (04/11/2026). When the server answers a status
+  check with a reading it judges bad, the row shows the value, the verdict («ΑΔΥΝΑΜΗ» for the
+  battery, «Κακή»/«Κακό» elsewhere) and the reading's time (`main._checked_bad`). Before, only
+  a good verdict reached the table and a weak battery was printed like a failed check, "—  N/A
+  Ο έλεγχος δεν ολοκληρώθηκε", so its voltage was lost. Pointed out in Globiled's review of
+  03/11/2026.
 - **The last column of the summary tables is "Διακύμανση (μέγ. − ελάχ.)"**: maximum minus
   minimum over the whole period, which is what it always held under the former name
   "Ημερήσια διακύμανση".

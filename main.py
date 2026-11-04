@@ -211,6 +211,25 @@ def _fetch_failed_note(fetch_failed) -> str:
             f"({', '.join(names)}), που δεν περιλαμβάν{'εται' if len(names) == 1 else 'ονται'} στον πίνακα.")
 
 
+def _checked_bad(result: dict) -> bool:
+    """True when the status check ran and the server judged the reading BAD,
+    as opposed to the check failing. check_status() answers a bad verdict
+    with {ok: False, raw, latest_time, explain, metrics} and a failure with
+    {ok: False, error | status_code}. The tables used to print a bad reading
+    as "—  N/A  Ο έλεγχος δεν ολοκληρώθηκε", so a weak battery looked like a
+    server error and its voltage was lost (Globiled review, 03/11/2026)."""
+    r = result or {}
+    return (not r.get("ok")) and "metrics" in r and not r.get("error") and not r.get("status_code")
+
+
+def _explain_words(result: dict) -> str:
+    """The checker's sentence reduced to its capitalised verdict words
+    ("ΚΑΛΗ", "ΑΔΥΝΑΜΗ"), or the whole sentence when it has none."""
+    explain = (result or {}).get("explain", "")
+    words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', explain)
+    return " ".join(words) if words else explain
+
+
 def _check_failure_text(result: dict) -> str:
     """The reason a status check gave no verdict, in words for the report.
     The raw upstream text ("HTTP 500", a urllib3 exception) used to go
@@ -2144,6 +2163,11 @@ def add_battery_section_to_docx(
                     status = "ΚΑΛΗ"
                     comments = "Η μπαταρία είναι εντός ορίων (χωρίς ακριβή τιμή)"
                     latest_time = result.get("latest_time", "")
+                elif _checked_bad(result):
+                    voltage = result.get("metrics", {}).get("Battery Voltage") or "—"
+                    status = "ΑΔΥΝΑΜΗ"
+                    comments = _explain_words(result)
+                    latest_time = result.get("latest_time", "")
                 else:
                     voltage = "—"
                     status = "N/A"
@@ -2257,6 +2281,11 @@ def add_signal_section_to_docx(
                     _explain = result.get("explain", "")
                     _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                     comments = " ".join(_upper_words) if _upper_words else _explain
+                    latest_time = result.get("latest_time", "")
+                elif _checked_bad(result):
+                    rssi = result.get("metrics", {}).get("RSSI", "")
+                    status = "Κακό"
+                    comments = _explain_words(result)
                     latest_time = result.get("latest_time", "")
                 else:
                     rssi = ""
@@ -2402,6 +2431,11 @@ def add_strain_section_to_docx(
                         _explain = result.get("explain", "")
                         _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                         comments = " ".join(_upper_words) if _upper_words else _explain
+                        latest_time = result.get("latest_time", "")
+                    elif _checked_bad(result):
+                        strain_value = result.get("metrics", {}).get("Strain", "")
+                        status = "Κακή"
+                        comments = _explain_words(result)
                         latest_time = result.get("latest_time", "")
                     else:
                         strain_value = ""
@@ -2549,6 +2583,11 @@ def add_hpa_section_to_docx(
                         _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                         comments = " ".join(_upper_words) if _upper_words else _explain
                         latest_time = result.get("latest_time", "")
+                    elif _checked_bad(result):
+                        hpa_value = result.get("metrics", {}).get("HPA", "")
+                        status = "Κακή"
+                        comments = _explain_words(result)
+                        latest_time = result.get("latest_time", "")
                     else:
                         hpa_value = ""
                         status = "N/A"
@@ -2673,6 +2712,11 @@ def add_charge_section_to_docx(
                 _explain = result.get("explain", "")
                 _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                 comments = " ".join(_upper_words) if _upper_words else _explain
+                latest_time = result.get("latest_time", "")
+            elif _checked_bad(result):
+                charge_value = result.get("metrics", {}).get("Charge", "")
+                status = "Κακή"
+                comments = _explain_words(result)
                 latest_time = result.get("latest_time", "")
             else:
                 charge_value = ""
@@ -2799,6 +2843,12 @@ def add_wls_section_to_docx(
                 _explain = result.get("explain", "")
                 _upper_words = re.findall(r'\b[Α-ΩΆΈΉΊΌΎΏΪΫ]{2,}\b', _explain)
                 comments = " ".join(_upper_words) if _upper_words else _explain
+                latest_time = result.get("latest_time", "")
+            elif _checked_bad(result):
+                water_level = result.get("metrics", {}).get("Water Level", "")
+                latest = result.get("metrics", {}).get("Latest", "")
+                status = "Κακή"
+                comments = _explain_words(result)
                 latest_time = result.get("latest_time", "")
             else:
                 water_level = ""
