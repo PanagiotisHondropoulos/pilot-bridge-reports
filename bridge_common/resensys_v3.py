@@ -124,6 +124,29 @@ SIMPLE_MAX_ATTEMPTS = 10
 #: Off: RESENSYS_BINARY=0 in the environment, or configure(binary=False).
 BINARY_TRANSFER: bool = os.environ.get("RESENSYS_BINARY", "1").strip().lower() not in ("0", "false", "off", "no")
 _FIELD_BY_DF: dict[str, str] = {}
+
+#: How long the normal fetcher waits for the server to send (the first byte,
+#: or the next one) before giving the request up and retrying it. It was
+#: 120 s. Timed on the staging server on 12/11/2026, a block normally came
+#: back in 2-6 s and the slowest that was not stalled took 28 s, while one
+#: request sat for 114 s and held its whole download up: a request silent
+#: for a minute is stalled, and asking again is quicker than waiting it out.
+#: RESENSYS_READ_TIMEOUT in the environment sets another value.
+try:
+    READ_TIMEOUT_SECONDS = max(5.0, float(os.environ.get("RESENSYS_READ_TIMEOUT", "") or 60))
+except ValueError:
+    READ_TIMEOUT_SECONDS = 60.0
+
+#: How many times one block waits out a 503/429 that carries Retry-After
+#: before the wait counts as a failed attempt. Since 13/11/2026 the staging
+#: server (Kostas Arvanitopoulos, Globiled) serves 4 jobs at a time for all
+#: keys together, queues the rest, and answers a full queue with HTTP 503 +
+#: "Retry-After: 3". That is "come back in 3 s", not a failure: it is waited
+#: out exactly, does not double the backoff, does not count towards the
+#: circuit breaker, and only after this many waits in a row (60 s at 3 s)
+#: does it consume one of the block's attempts.
+THROTTLE_WAITS_PER_ATTEMPT = int(os.environ.get("RESENSYS_THROTTLE_WAITS", "20"))
+
 # Cooperative cancellation. None (the default) means "never cancel", so a
 # caller that never sets this -- TQR's and Pilot's own command-line runs --
 # behaves exactly as before this existed. The GUI sets it to its Break
@@ -566,6 +589,25 @@ def _retry_after_seconds(exc) -> float | None:
     return max(1.0, seconds)
 
 
+def _request_id(resp) -> str:
+    """The server's X-Request-ID, for Globiled to match against its logs
+    (asked for on 13/11/2026 with the time, parameters and HTTP code of
+    any failed request); '' when absent."""
+    headers = getattr(resp, "headers", None) or {}
+    return str(headers.get("X-Request-ID") or headers.get("X-Request-Id") or "").strip()
+
+
+def _explain_4xx(status: int) -> str:
+    """What a client error from /data_acquire means since 13/11/2026."""
+    if status == 404:
+        return "the SID/DID pair is not registered on the server"
+    if status == 400:
+        return "the request was malformed (parameters)"
+    if status in (401, 403):
+        return "the API key was refused"
+    return "the request was refused"
+
+
 def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df_code: str,
                  block_start: int, block_end: int, downsample: str | None,
                  max_attempts: int, base_sleep: float) -> tuple[list, str, bool]:
@@ -616,20 +658,25 @@ def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df
         # With one host (no alternates configured) this is unchanged.
         attempts_here = max_attempts if host_idx == len(urls) - 1 else min(2, max_attempts)
         sleep_time = base_sleep
-        for attempt in range(attempts_here):
+        attempt = 0
+        throttled = 0  # consecutive Retry-After waits (see THROTTLE_WAITS_PER_ATTEMPT)
+        while attempt < attempts_here:
             _raise_if_cancelled()
             acquire_slot()
             try:
                 wait_for_gap()
-                resp = session.post(url, json=payload, headers=headers, timeout=(10, 120))
+                resp = session.post(url, json=payload, headers=headers,
+                                    timeout=(10, READ_TIMEOUT_SECONDS))
                 if resp.status_code == 204:
                     note_success()
                     return [], "", False
                 if resp.status_code in (429, 502, 503, 504):
                     raise requests.HTTPError(f"{resp.status_code} Server Error", response=resp)
                 if 400 <= resp.status_code < 500:
-                    print(f"      ! data_acquire HTTP {resp.status_code} (SID={sid}, DID={did}, DF={df_code}, "
-                          f"host={url}): {resp.text[:200]}")
+                    rid = _request_id(resp)
+                    print(f"      ! data_acquire HTTP {resp.status_code}: {_explain_4xx(resp.status_code)} "
+                          f"(SID={sid}, DID={did}, DF={df_code}, {payload['T_start']} -> {payload['T_end']}, "
+                          f"host={url}{', X-Request-ID=' + rid if rid else ''}): {resp.text[:200]}")
                     return [], "", True
                 resp.raise_for_status()
                 if use_binary:
@@ -646,13 +693,24 @@ def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df
             except Exception as exc:
                 last_exc = exc
                 status = getattr(getattr(exc, "response", None), "status_code", None)
+                retry_after = _retry_after_seconds(exc) if status in (429, 503) else None
+                if retry_after is not None and throttled < THROTTLE_WAITS_PER_ATTEMPT:
+                    # The server's queue is full and it said when to come
+                    # back: wait exactly that (a little jitter so the
+                    # in-flight requests do not all return in the same
+                    # instant), keep the backoff where it is, do not touch
+                    # the breaker, and do not spend an attempt.
+                    throttled += 1
+                    _interruptible_sleep(min(retry_after + random.uniform(0.0, 0.5), 300.0))
+                    continue
+                throttled = 0
                 client_error = (isinstance(exc, requests.HTTPError)
                                 and status is not None and 400 <= status < 500)
                 if not client_error:
                     note_server_failure()
-                if attempt < attempts_here - 1:
+                attempt += 1
+                if attempt < attempts_here:
                     jittered = sleep_time * random.uniform(0.5, 1.5)
-                    retry_after = _retry_after_seconds(exc)
                     if retry_after is not None:
                         delay = min(max(jittered, retry_after), 300.0)
                     else:
@@ -665,8 +723,10 @@ def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df
             print(f"      ! {url} failed after {attempts_here} attempts ({last_exc}); "
                   f"trying alternate host {urls[host_idx + 1]} (SID={sid}, DID={did}, DF={df_code})")
     hosts_tried = f"{len(urls)} host(s)" if len(urls) > 1 else "1 host"
+    rid = _request_id(getattr(last_exc, "response", None))
     print(f"      ! data_acquire failed on {hosts_tried} after {max_attempts} attempts each "
-          f"(SID={sid}, DID={did}, DF={df_code}): {last_exc}")
+          f"(SID={sid}, DID={did}, DF={df_code}, {payload['T_start']} -> {payload['T_end']}"
+          f"{', X-Request-ID=' + rid if rid else ''}, {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}): {last_exc}")
     # The server could not serve this block (a 4xx returned above, never
     # here): tell a batch run, which sets the bridge aside and redoes it
     # once the others are done (report_batch.run_with_deferral).
