@@ -209,8 +209,20 @@ python region_report.py --bridges bridges.txt --template template.docx
   and the set-aside ones are generated again afterwards, `DEFER_RETRY_ROUNDS` (2) times, each
   after `DEFER_COOLDOWN_S` (10 min); after `DEFER_PAUSE_AFTER` (3) consecutive unavailable
   bridges the run pauses for the cool-down. A bridge still unavailable on the last retry is
-  named in the log as INCOMPLETE. Before, this project wrote the report with the missing
+  named in the log as NOT issued. Before, this project wrote the report with the missing
   data simply absent.
+- **No report with missing data** (17/11/2026, the same rule in every generator):
+  `report_batch.download_failures()` counts the downloads given up on and, where the shared
+  v3 fetcher is used, every block it could not fetch (4xx included; an empty answer is not a
+  failure). The generator reads it before and after one report and, when it rose, prints
+  `[NOT ISSUED] … data missing` and saves nothing — a document with a hole in its data is not
+  a report, and one on disk would be taken for finished. Server failures are retried by the
+  batch runner; a 4xx needs the request or the credentials corrected. Documents are saved
+  atomically (`report_batch.save_docx_atomically`: temporary file, then rename), so a failed
+  save leaves no partial file.
+  In this project the rule also covers a sensor whose strain/acceleration fetch failed
+  (`fetch_failed` from `sensor_data.process_all_sensor_data`, an exception or a give-up, not
+  "no data"); the cover `render_docx` had written is removed with the rest.
 
 - **Installation date.** A bridge's sensors were installed on the first day of its
   pilot report period (`Pilot_Date_Start`, after the manual overrides in

@@ -53,7 +53,7 @@ from bridge_info import (
 )
 
 from sensor_data import process_all_sensor_data
-from report_batch import run_with_deferral
+from report_batch import run_with_deferral, download_failures, save_docx_atomically
 from battery_checker import check_battery
 from signal_checker import check_signal
 from strain_checker import check_strain
@@ -893,6 +893,10 @@ def generate_bridge_docx(
 
     # Reset per-bridge API bytes tracker to avoid cumulative counts across bridges
     api_bytes_tracker.reset()
+    # Downloads given up on while this report is produced -- the bridge
+    # metadata below, every section's measurements -- decide at the end
+    # whether a document is saved at all (report_batch.download_failures).
+    failures_before = download_failures()
 
     if data is None:
         data = _cached_fetch_bridge(code_name)
@@ -1083,8 +1087,30 @@ def generate_bridge_docx(
         except Exception as exc:
             print(f"     ! {fn.__name__} failed: {exc}")
 
+    # No report with missing data (17/11/2026, the rule every generator
+    # applies): a document with a section's measurements absent is not a
+    # report, and one on disk is taken for finished by the next run and by
+    # the reader. The cover rendered above is removed too. A server-side
+    # failure is retried by the batch runner (run_with_deferral); a 4xx
+    # needs the request or the credentials corrected first.
+    failed_downloads = download_failures() - failures_before
+    missing = sorted(set(strain_fetch_failed) | set(accel_fetch_failed))
+    if failed_downloads or missing:
+        which = ", ".join(str(m) for m in missing) if missing and "*" not in missing else "sensor data"
+        print(f"     [NOT ISSUED] {out_path.name}: data missing ({failed_downloads} failed "
+              f"download(s); {which}); report not saved. Run it again later.")
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"     ! could not remove the partial {out_path.name}: {exc}")
+        return None
+
     add_ellada2_logo(doc)
-    doc.save(str(out_path))
+    try:
+        save_docx_atomically(doc, out_path)
+    except Exception as exc:  # noqa: BLE001 - a failed save is not a report
+        print(f"     ! save failed ({type(exc).__name__}): {exc}")
+        return None
     try:
         _copy_to_pilot_reports_dir(out_path, region_code)
     except Exception as e:
@@ -1156,7 +1182,7 @@ def process(excel: Path, template: Path, out_dir: Path, column: str | int,
         describe=lambda job: job[1], log=lambda m: print(f"  {m}"))
     for _idx, code_name in still_unavailable:
         print(f"  ! {code_name}: the server was still unavailable on the last retry -- its "
-              "report is INCOMPLETE (data missing); run it again later.")
+              "report was NOT issued (data missing); run it again later.")
 
 
 def add_deformation_section_to_docx(

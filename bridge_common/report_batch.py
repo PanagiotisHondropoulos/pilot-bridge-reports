@@ -41,8 +41,11 @@ GAVE-UP COUNTER
 """
 from __future__ import annotations
 
+import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 
 #: Retry passes over the set-aside jobs, and the wait before each.
 DEFER_RETRY_ROUNDS = 2
@@ -66,6 +69,54 @@ def gave_up_count() -> int:
         return _gave_up
 
 
+def download_failures() -> int:
+    """Failed downloads so far in this process, for the NO-REPORT-WITH-
+    MISSING-DATA rule every generator applies (17/11/2026): a generator
+    reads this before and after producing one report and, when the number
+    rose, does not save the document -- a report with a hole in its data
+    is not a report, and one on disk is taken for finished by the next run.
+
+    The sum of two counters: note_gave_up() above (any fetcher, server
+    errors only) and, where the shared v3 fetcher is imported in this
+    process, resensys_v3.fetch_failure_count() (every block it could not
+    fetch, 4xx included; successful empty answers are not failures). A v3
+    give-up is in both, so the number is an upper bound -- what matters is
+    whether it changed. Looked up by name on each call so that a generator
+    the GUI runs in-process (its own resensys_v3 swapped in under that
+    name) counts its own fetches."""
+    total = gave_up_count()
+    fetcher = sys.modules.get("resensys_v3")
+    if fetcher is None:
+        try:
+            import resensys_v3 as fetcher  # noqa: PLC0415 - optional, per project
+        except ImportError:
+            fetcher = None
+    count = getattr(fetcher, "fetch_failure_count", None)
+    if callable(count):
+        total += int(count())
+    return total
+
+
+def save_docx_atomically(doc, path) -> None:
+    """Save a python-docx Document so that a failed save leaves no partial
+    file: written to a temporary file beside `path`, then renamed over it.
+    Half a .docx on disk would be skipped as "already generated" by the next
+    run (and would not open). Raises what the save raised; an existing
+    `path` is untouched then."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}.",
+                                         suffix=".docx", delete=False) as stream:
+            temporary = Path(stream.name)
+            doc.save(stream)
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def run_with_deferral(jobs, run_one, *, describe=str, log=print,
                       unavailable_errors: tuple = (),
                       retry_rounds: int | None = None, cooldown_s: float | None = None,
@@ -75,8 +126,9 @@ def run_with_deferral(jobs, run_one, *, describe=str, log=print,
     Returns (done, still_unavailable, failed): lists of jobs, `failed` as
     (job, exception) pairs. A job whose last retry still met the server's
     unavailability is in `still_unavailable` -- when it did produce a
-    document (the Bimonthly and Pilot generators write one even with data
-    missing), that document is incomplete and the caller should say so.
+    document -- since 17/11/2026 none does: every generator checks
+    download_failures() before saving and issues no report with data
+    missing -- that document is incomplete and the caller should say so.
     `should_stop()` ends the run early; `sleep(seconds)` is how the
     cool-downs wait (a GUI passes one its Break button interrupts).
     """
