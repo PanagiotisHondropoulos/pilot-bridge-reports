@@ -539,6 +539,24 @@ _RESULT_MEMO_MAX = 12
 _result_memo: dict[tuple, pd.DataFrame] = {}
 _result_memo_lock = threading.Lock()
 
+# A report must distinguish a failed download (including 403) from a
+# successful empty response. Monotonic and process-wide, like report_batch's
+# gave-up counter, so failures in prefetch/section worker threads are visible.
+_fetch_failure_count = 0
+_fetch_failure_lock = threading.Lock()
+
+
+def fetch_failure_count() -> int:
+    """Number of failed blocks, including client errors, in this process."""
+    with _fetch_failure_lock:
+        return _fetch_failure_count
+
+
+def _note_fetch_failures(count: int) -> None:
+    global _fetch_failure_count
+    with _fetch_failure_lock:
+        _fetch_failure_count += count
+
 
 def _memo_get(key: tuple) -> pd.DataFrame | None:
     with _result_memo_lock:
@@ -827,6 +845,7 @@ def fetch_data_v3(
     """
     if not API_KEY or not API_V3_URL:
         print("      ! Resensys API key / root not configured; cannot fetch data")
+        _note_fetch_failures(1)
         return None
 
     _raise_if_cancelled()
@@ -909,16 +928,18 @@ def fetch_data_v3(
     for rows in block_rows:
         if rows:
             all_rows.extend(rows)
-    if not all_rows:
-        return None
     if failed_blocks:
+        _note_fetch_failures(failed_blocks)
         print(f"      ! {failed_blocks} block(s) failed (SID={sid}, DID={did}, DF={df_code}) — "
               f"failed blocks are not cached and will be retried on the next run")
+    if not all_rows:
+        return None
 
     df = _frame_from_rows(all_rows, fields[0] if fields else "", start_unix, end_unix)
     if df is None:
         return None
-    _memo_put(memo_key, df)
+    if not failed_blocks:
+        _memo_put(memo_key, df)
     return df
 
 
