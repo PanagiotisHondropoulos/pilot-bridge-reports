@@ -54,8 +54,12 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-MAX_CONCURRENT_REQUESTS = int(os.getenv("MAX_API_WORKERS", "4"))
-MIN_REQUEST_INTERVAL = float(os.getenv("API_MIN_REQUEST_INTERVAL", "0.75"))
+# 8 in flight, no gap (18/11/2026): what Globiled asked for once the staging
+# server queues requests and answers a full queue with Retry-After (13/11/2026),
+# and what the GUI's Settings > Pacing > Fast now is. Measured on real
+# downloads: three times faster than the previous 4 / 0.75 s, no failures.
+MAX_CONCURRENT_REQUESTS = int(os.getenv("MAX_API_WORKERS", "8"))
+MIN_REQUEST_INTERVAL = float(os.getenv("API_MIN_REQUEST_INTERVAL", "0.0"))
 API_FAILURE_THRESHOLD = int(os.getenv("API_FAILURE_THRESHOLD", "5"))
 API_COOLDOWN_SECONDS = float(os.getenv("API_COOLDOWN_SECONDS", "60"))
 
