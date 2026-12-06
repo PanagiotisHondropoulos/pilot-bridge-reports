@@ -54,6 +54,10 @@ import requests
 import urllib3
 
 import api_rate_limiter
+try:  # which site holds a device's data on given days (bridge_common/site_map.py)
+    import site_map as _site_map
+except ImportError:  # pragma: no cover - a project without the map reads sites as given
+    _site_map = None
 try:  # the shared batch module; optional so this file still runs on its own
     from report_batch import note_gave_up as _note_gave_up
 except ImportError:  # pragma: no cover
@@ -380,6 +384,24 @@ def cache_path(sensor_name: str | None, sid: str, did: str, df_code: str,
     return Path(DATA_CACHE_DIR) / f"{sensor}_{d0}-{d1}_{component}.npz"
 
 
+def block_site(sid: str, did: str, sensor_name: str | None, block_start: int,
+               block_end: int) -> tuple[str, str | None]:
+    """(site to ask, name for the cache file) for one block.
+
+    The Bridges API's site is not always the one Resensys holds the data
+    under (site_map.py). The site is chosen per block, so a sensor that moved
+    gateway mid-period is read from each site for its own days. A block read
+    from another site is cached as "<sensor>.site<SID>": the cache is keyed by
+    sensor name, and the empty blocks already cached under the plain name
+    (from the wrong site) must not be served for it."""
+    if _site_map is None:
+        return sid, sensor_name
+    site = _site_map.resolve(sid, did, block_start, block_end, name=sensor_name)
+    if site == sid:
+        return sid, sensor_name
+    return site, f"{sensor_name or f'{sid}_{did}'}.site{site}"
+
+
 def _normalise_times(rows: list) -> list:
     """Bring every row's timestamp to Unix SECONDS, whatever unit it came in.
 
@@ -465,7 +487,8 @@ def coverage(sid: str, did: str, df_code: str, start_time, end_time,
     cached = 0
     if _cache_read_allowed():
         for b0, b1 in blocks:
-            p = cache_path(sensor_name, sid, did, df_code, b0, b1)
+            site, name = block_site(sid, did, sensor_name, b0, b1)
+            p = cache_path(name, site, did, df_code, b0, b1)
             if p is not None and p.exists():
                 cached += 1
     return len(blocks), cached
@@ -861,10 +884,11 @@ def fetch_data_v3(
     # Serve what the disk cache has; queue the rest.
     block_rows: list[list | None] = [None] * len(blocks)
     fields: list[str] = []
-    pending: list[tuple[int, int, int, Path | None]] = []
+    pending: list[tuple[int, int, int, Path | None, str]] = []
     read_allowed = _cache_read_allowed()
     for i, (b0, b1) in enumerate(blocks):
-        path = cache_path(sensor_name, sid, did, df_code, b0, b1)
+        site, name = block_site(sid, did, sensor_name, b0, b1)
+        path = cache_path(name, site, did, df_code, b0, b1)
         if read_allowed and path is not None and path.exists():
             loaded = _read_block(path)
             if loaded is not None:
@@ -872,17 +896,17 @@ def fetch_data_v3(
                 if field:
                     fields.append(field)
                 continue
-        pending.append((i, b0, b1, path))
+        pending.append((i, b0, b1, path, site))
 
     failed_blocks = 0
     if pending and SIMPLE_FETCHER:
         # Resensys's chunked, paced fetcher, one block after another; a
         # block it cannot get after its ten attempts is left uncached and
         # counted, exactly like a failed block of the normal path.
-        for i, b0, b1, path in pending:
+        for i, b0, b1, path, site in pending:
             _raise_if_cancelled()
             try:
-                rows, field = simple_fetch(sid, did, str(df_code), b0, b1, downsample)
+                rows, field = simple_fetch(site, did, str(df_code), b0, b1, downsample)
             except FetchCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001 - reported, then the next block
@@ -903,9 +927,9 @@ def fetch_data_v3(
         workers = max(1, min(len(pending), api_rate_limiter.MAX_CONCURRENT_REQUESTS))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="block") as pool:
             futures = {
-                pool.submit(_fetch_block_guarded, session, urls, headers, sid, did, str(df_code),
+                pool.submit(_fetch_block_guarded, session, urls, headers, site, did, str(df_code),
                             b0, b1, downsample, max_attempts, base_sleep, path, now_unix): i
-                for i, b0, b1, path in pending
+                for i, b0, b1, path, site in pending
             }
             try:
                 for future in as_completed(futures):
@@ -1176,13 +1200,14 @@ def _unique_coverage(requests_: list[dict]) -> tuple[int, int]:
     for r in requests_:
         df_code = str(r["df_code"])
         for b0, b1 in block_range(to_unix(r["start"]), to_unix(r["end"])):
-            key = (r["sid"], r["did"], df_code, b0)
+            site, name = block_site(r["sid"], r["did"], r.get("sensor_name"), b0, b1)
+            key = (site, r["did"], df_code, b0)
             if key in seen:
                 continue
             seen.add(key)
             if not read_allowed:
                 continue
-            path = cache_path(r.get("sensor_name"), r["sid"], r["did"], df_code, b0, b1)
+            path = cache_path(name, site, r["did"], df_code, b0, b1)
             if path is not None and path.exists():
                 cached += 1
     return len(seen), cached

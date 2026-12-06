@@ -15,6 +15,10 @@ from resensys_hosts import PORTAL_BASE, PORTAL_PLOT_URL, portal_graph_referer
 import json
 from datetime import datetime
 from pathlib import Path
+try:  # which site holds a device's data on given days (site_map.py)
+    import site_map as _site_map
+except ImportError:  # pragma: no cover - sites are then read as given
+    _site_map = None
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -52,6 +56,8 @@ def _fetch_wls_data(sensor: dict, session: requests.Session, csrftoken: str) -> 
     # ~27 h before the local end it was sent alongside. A date-only value
     # still means the whole local day; a clock time (TER's windows) is kept.
     start_local, end_local, start_utc, end_utc = local_and_utc_range(pilot_start, pilot_finish)
+    if _site_map is not None:  # the Bridges API's site may not hold the data
+        site_id = _site_map.resolve(site_id, device_id, pilot_start, pilot_finish, name=sensor.get("Code_name"))
 
     form_data = {
         "username": USERNAME,

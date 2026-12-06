@@ -32,6 +32,11 @@ import pandas as pd
 import requests
 import urllib3
 
+try:  # which site holds a device's data on given days (site_map.py)
+    import site_map as _site_map
+except ImportError:  # pragma: no cover - sites are then read as given
+    _site_map = None
+
 from api_rate_limiter import (MAX_BACKOFF_SECONDS, acquire_slot, is_client_error,
                               note_server_failure, note_success, release_slot,
                               retry_after_seconds, wait_for_gap)
@@ -90,6 +95,8 @@ def fetch_acceleration_axis(
     # derived end_utc from the end date's midnight, putting the UTC end
     # ~27 h before the local end it was paired with.
     start_local, end_local, start_utc, end_utc = local_and_utc_range(start_date, end_date)
+    if _site_map is not None:  # the Bridges API's site may not hold the data
+        site_id = _site_map.resolve(site_id, device_id, start_date, end_date, name=None)
 
     if username is None:
         # The portal account both former copies sent (as wls_raw_charts

@@ -28,6 +28,10 @@ import sys
 import threading
 import time
 from pathlib import Path
+try:  # which site holds a device's data on given days (site_map.py)
+    import site_map as _site_map
+except ImportError:  # pragma: no cover - sites are then read as given
+    _site_map = None
 
 # This module is a copy in <project>/bridge_common; files it looks for by
 # path belong to the project, one folder up.
@@ -219,10 +223,13 @@ class DeformationReportSection:
         # (EEST) and UTC+2 in winter, and the UTC end must be the SAME
         # instant as the 23:59:59 local end. See resensys_time.
         start_local, end_local, start_utc, end_utc = local_and_utc_range(start_date, end_date)
+        site_id = sensor['site_id']
+        if _site_map is not None:  # the Bridges API's site may not hold the data
+            site_id = _site_map.resolve(site_id, sensor['device_id'], start_date, end_date, name=sensor.get('Code_name'))
         return {
             'username': getattr(self, 'username', None) or _portal_username(),
             'selected_DID': sensor['device_id'],
-            'selected_SID': sensor['site_id'],
+            'selected_SID': site_id,
             'selected_DF': '3002',  # Data format for strain
             'selected_Q': measurement_type,
             'selected_Unit': unit,
