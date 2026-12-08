@@ -26,6 +26,7 @@ from resensys_hosts import BRIDGES_API_URL
 
 import argparse
 import re
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -40,6 +41,7 @@ from docxcompose.composer import Composer
 
 import cover_page
 import report_preamble
+import report_stamp                    # which code produced the report (docx properties)
 
 # ---------------------------------------------------------------------------
 # Re-use all helpers from main.py
@@ -339,6 +341,11 @@ def _strip_b_heading_from_doc(source: Document) -> None:
 # ---------------------------------------------------------------------------
 # Per-bridge report generation (delegates to main.generate_bridge_docx)
 # ---------------------------------------------------------------------------
+def region_code_of(code_name: str) -> str:
+    """'ΗΠΕ' from 'ΗΠΕ_011_ΚΟΡ'."""
+    return code_name.split("_")[0]
+
+
 def _generate_bridge_docx(
     code_name: str,
     idx: int,
@@ -527,8 +534,11 @@ def generate_region_report(
     out_path: Path,
     skip_bridge_gen: bool = False,
     force: bool = False,
-) -> None:
-    """
+) -> bool:
+    """True when the region report was assembled, False when it was not
+    (no bridges, or a bridge without a chapter); main() turns False into
+    exit code 2, which the batch scripts report as a failure.
+
     1. Get list of code_names (API or txt).
     2. Fetch region metadata.
     3. Collect pilot date range.
@@ -564,7 +574,7 @@ def generate_region_report(
 
     if not code_names:
         print("No bridges found. Aborting.")
-        return
+        return False
 
     # --- Step 2: date range ---
     print("Collecting pilot date range...")
@@ -598,16 +608,28 @@ def generate_region_report(
     out_dir = out_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    bridge_paths: list[Path] = []
+    # A bridge whose chapter is missing used to be left out of the region
+    # report without a word (`if bp: append`), and the report was saved. Now
+    # its chapter is generated again after the others when the server was the
+    # cause (report_batch.run_with_deferral, as main.py does), and a region
+    # report with a bridge still missing is NOT assembled: the bridges are
+    # listed in <report>_issues.xlsx and the log. Running the same command
+    # again reuses the chapters already made and generates only the missing
+    # ones (08/12/2026).
+    import issue_log
+    issue_log.clear_issues()
+    made: dict[str, Path] = {}
     if skip_bridge_gen:
         print("  --skip-bridge-gen: using existing per-bridge .docx files from output dir")
         for code_name in code_names:
             p = out_dir / f"{code_name}.docx"
             if p.exists():
-                bridge_paths.append(p)
+                made[code_name] = p
                 print(f"    Found {p.name}")
             else:
-                print(f"    ! Missing {p.name}, skipping")
+                print(f"    ! Missing {p.name}")
+                issue_log.add_issue("chapter missing", bridge=code_name,
+                                    reason=f"{p.name} not found (--skip-bridge-gen)")
     else:
         # Shared Resensys session for all bridges in this region
         session, csrftoken = None, ""
@@ -617,9 +639,12 @@ def generate_region_report(
         except Exception as exc:
             print(f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
 
-        for idx, code_name in enumerate(code_names, start=1):
+        from report_batch import run_with_deferral, gave_up_count
+
+        def _one_bridge(job):
+            idx, code_name = job
             print(f"\n  [{idx}/{len(code_names)}] Processing {code_name}...")
-            region_code = code_name.split("_")[0]
+            before = gave_up_count()
             bp = _generate_bridge_docx(
                 code_name=code_name,
                 idx=idx,
@@ -629,17 +654,62 @@ def generate_region_report(
                 force=force,
                 session=session,
                 csrftoken=csrftoken,
-                region_code=region_code,
+                region_code=region_code_of(code_name),
             )
             if bp:
-                bridge_paths.append(bp)
+                made[code_name] = Path(bp)
+            elif gave_up_count() == before:
+                # Not the server (that case returns normally and is set aside
+                # by run_with_deferral): a stage failed or the data were
+                # incomplete. Not retried.
+                raise RuntimeError("no document: data missing or a stage failed (see the log above)")
 
+        _done, still_unavailable, errors = run_with_deferral(
+            list(enumerate(code_names, start=1)), _one_bridge,
+            describe=lambda job: job[1], log=lambda m: print(f"  {m}"))
+        for _idx, code_name in still_unavailable:
+            if code_name not in made:
+                issue_log.add_issue("not issued", bridge=code_name,
+                                    reason="server unavailable on the last retry (data missing)")
+        for (_idx, code_name), exc in errors:
+            issue_log.add_issue("not issued", bridge=code_name, reason=str(exc))
+
+    bridge_paths = [made[c] for c in code_names if c in made]
+    missing = [c for c in code_names if c not in made]
     print(f"\n  Per-bridge files: {bridge_paths}")
+    issues_file = out_path.with_name(f"{out_path.stem}_issues.xlsx")
+    if missing:
+        print(f"\n  [NOT ASSEMBLED] {out_path.name}: {len(missing)} of {len(code_names)} bridge(s) "
+              f"have no chapter: {', '.join(missing)}.")
+        try:
+            issues_path = issue_log.save_issues(issues_file)
+        except OSError as exc:  # e.g. the previous list still open in Excel
+            issues_path = None
+            print(f"  ! The list of issues could not be saved to {issues_file.name}: {exc}")
+        if issues_path:
+            print(f"  The list is in {issues_path}.")
+        # A previous run's report at the expected path would read as this
+        # run's result: move it aside (kept, not deleted).
+        if out_path.exists():
+            stale = out_path.with_name(f"{out_path.stem}_ΠΡΟΗΓΟΥΜΕΝΗ{out_path.suffix}")
+            try:
+                os.replace(out_path, stale)
+                print(f"  The previous {out_path.name} was renamed {stale.name}.")
+            except OSError as exc:
+                print(f"  ! The previous {out_path.name} is still in place ({exc}); it is NOT this run's.")
+        print("  Run the same command again: the chapters already made are reused "
+              "(unless --force) and only the missing ones are generated.")
+        return False
 
     assemble_region_report(bridge_paths, out_path, region_template=region_template,
                            region_display=region_display, date_range=date_range,
                            logo_path=logo_path)
     print(f"\nRegion report saved: {out_path}")
+    if issues_file.exists():
+        try:
+            issues_file.unlink()  # an earlier run's list; nothing is missing now
+        except OSError:
+            pass
     # The shared folder on the Windows machine these are issued from. Elsewhere
     # "C:/..." is a relative path, and the copy made a "C:" folder in the project.
     if REGIONAL_REPORTS_DIR.is_absolute():
@@ -649,6 +719,7 @@ def generate_region_report(
             print(f"  Copied to: {REGIONAL_REPORTS_DIR / out_path.name}")
         except Exception as e:
             print(f"  ! Failed to copy to regional reports dir: {e}")
+    return True
 
 
 def assemble_region_report(
@@ -746,6 +817,7 @@ def assemble_region_report(
     # Save the merged document
     _enforce_report_formatting(composer.doc)
     add_ellada2_logo(composer.doc)
+    print(f"Version: {report_stamp.stamp(composer.doc, 'Pilot')}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     composer.save(str(out_path))
     return out_path
@@ -859,7 +931,7 @@ def main() -> None:
             region_slug = safe_filename(args.bridges.stem) if args.bridges else "bridges"
         out_path = Path("output") / f"region_{region_slug}.docx"
 
-    generate_region_report(
+    assembled = generate_region_report(
         region_api_name=args.region,
         bridges_txt=args.bridges,
         bridge_template=args.template,
@@ -868,6 +940,8 @@ def main() -> None:
         skip_bridge_gen=args.skip_bridge_gen,
         force=args.force,
     )
+    if not assembled:
+        sys.exit(2)  # the batch scripts check the exit code, not the output
 
 
 if __name__ == "__main__":

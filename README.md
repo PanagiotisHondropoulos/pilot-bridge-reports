@@ -156,6 +156,21 @@ python region_report.py --bridges bridges.txt --template template.docx
 
 - One `<code_name>.docx` per bridge in the output directory (same full pipeline as `main.py`).
 - One combined `region_<code>.docx` with the region template cover + TOC + all bridge sections.
+- **No region report with a bridge missing** (08/12/2026). A bridge the server could not serve
+  is generated again after the others (`report_batch.run_with_deferral`). If a bridge still
+  has no chapter, the region report is not assembled: the bridges and the reason are listed in
+  the log and in `region_<code>_issues.xlsx` beside it (`issue_log.py`, from Globiled's copy of
+  this project). Run the same command again: the chapters already made are reused (unless
+  `--force`), only the missing ones are generated. Before, such a bridge was left out of the
+  region report without a word. The app's Pilot region report follows the same rule.
+  `region_report.py` then exits with code 2, so `run_all_regions.py` and the other batch
+  scripts report the region as failed, and a previous `region_<code>.docx` is renamed
+  `region_<code>_ΠΡΟΗΓΟΥΜΕΝΗ.docx` so that it is not taken for this run's report. When the
+  region is later assembled, the old `_issues.xlsx` is removed.
+- **A chapter file exists only when finished.** `generate_bridge_docx` renders the cover to
+  `.<code>.cover.docx` and writes `<code>.docx` only at the end (`save_docx_atomically`).
+  Before, the cover was written under the final name first, so a run that stopped half way
+  left a cover-only file that the next region run reused as a finished chapter.
 
 ## Project Structure
 
@@ -182,6 +197,11 @@ python region_report.py --bridges bridges.txt --template template.docx
 
 ## Notes
 
+- **Every report records which code produced it** (08/12/2026, `bridge_common/report_stamp.py`).
+  Just before the final save (`main.py`, `region_report.py`), Word's File ▸ Info ▸ Properties ▸ Comments gets e.g.
+  `SmartBridges 1.1.45 · Pilot <commit> (<commit date>) · <date time>`; «εκτός εφαρμογής» when run
+  outside the app, «+ τοπικές αλλαγές» when tracked files differ from the commit. The log prints the
+  same text as `Version: …`. A report without it was not produced by our current code.
 - **Shared modules live in this project's `bridge_common/` folder and are edited in
   `75 Software/bridge_common`, not here.** `python bridge_common/sync_common.py` overwrites
   the copies, and refuses to overwrite one edited here by hand. The project's files that
@@ -251,6 +271,28 @@ python region_report.py --bridges bridges.txt --template template.docx
   a good verdict reached the table and a weak battery was printed like a failed check, "—  N/A
   Ο έλεγχος δεν ολοκληρώθηκε", so its voltage was lost. Pointed out in Globiled's review of
   03/11/2026.
+- **Three verdicts: good, bad, or none** (08/12/2026, taken from Globiled's `status_client.py`
+  of 03/11/2026). For a device with no recent reading the server answers
+  `{"status": "no_data", "reason": "No battery reading in the last 24 hours"}`. That used to
+  count as bad and was printed as «ΑΔΥΝΑΜΗ». Now `status_checker` returns `verdict` True,
+  False or None, and a row without a verdict shows the value and time if any, «N/A» and the
+  server's reason in Greek (`status_checker.REASONS_EL`; an unknown English reason becomes
+  a general Greek sentence). Status words are matched at the start of a word with accents
+  and case ignored («ΑΔΥΝΑΜΗ», "abnormal", "offline", "not ok" are bad; "below", "slow" are
+  not "low"). A status word the module does not know is shown as «Απάντηση του διακομιστή:
+  «…»» instead of claiming there was no verdict. A 200 answer that is not an object or
+  carries `error` is a failed check. The status requests go through `api_rate_limiter`, and
+  429/5xx answers are retried 5 times (1-2-4-8 s with jitter; a Retry-After is honoured up
+  to 300 s); the last failure counts as a failed download, so the report is set aside and
+  redone later. The strain and HPA checks are not run when their table shows 14:00 values,
+  so a failure in a check whose answer is not used cannot withhold the report.
+  Tests: `test_status_checker.py`.
+- **A 14:00 value is not a verdict.** In a past period the strain and acceleration tables
+  take the sample nearest 14:00 of the last day; nothing assesses it. Those rows used to say
+  «Καλή», even with no value. They now say «N/A» and «Ιστορική μέτρηση κοντά στις 14:00 …·
+  δεν έγινε αξιολόγηση ποιότητας» (strain: «χωρίς αντιστάθμιση θερμοκρασίας», since the value
+  is the cleaned series, not the compensated one), or «Δεν υπάρχει τιμή κοντά στις 14:00 της τελευταίας
+  ημέρας» when there is none (Globiled's wording of 03/11/2026, 08/12/2026).
 - **The last column of the summary tables is "Διακύμανση (μέγ. − ελάχ.)"**: maximum minus
   minimum over the whole period, which is what it always held under the former name
   "Ημερήσια διακύμανση".

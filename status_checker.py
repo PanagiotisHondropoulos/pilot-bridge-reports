@@ -15,6 +15,18 @@ Their public API is unchanged: each module still exports
 check_<name>(did) and still returns the same dict shape
 ({ok, raw, latest_time, explain, metrics}, or {ok: False, error/...} on
 failure), so main.py's imports and call sites are untouched.
+
+THREE VERDICTS (08/12/2026, from Globiled's status_client.py of 03/11).
+The server answers good, bad, or neither: for a device with no recent
+reading it says {"status": "no_data", "reason": "No battery reading in the
+last 24 hours"} (checked on the Greek staging server, 08/12/2026). This
+module used to count everything that was not a pass word as BAD, so such a
+device was printed as «ΑΔΥΝΑΜΗ» -- and since 04/11 (1c2d00b) shown as a bad
+reading rather than N/A. Now the result carries "verdict": True, False or
+None, and "reason" (in Greek) when the server gave no verdict. A 200 reply
+that is not an object or carries "error" is a failed check, not a verdict.
+The requests go through the shared api_rate_limiter, and 429/5xx answers
+are retried like a dropped connection.
 """
 from __future__ import annotations
 
@@ -32,6 +44,11 @@ import requests
 import urllib3
 from dotenv import load_dotenv
 
+import random
+import re
+import unicodedata
+from types import SimpleNamespace
+
 from resensys_hosts import API_ROOT
 from utils import round_value
 try:  # the shared batch module (report_batch.py); optional so this file runs on its own
@@ -39,6 +56,20 @@ try:  # the shared batch module (report_batch.py); optional so this file runs on
 except ImportError:  # pragma: no cover
     def note_gave_up() -> None:
         pass
+try:  # the shared request pacing (api_rate_limiter.py), as every data fetch uses
+    from api_rate_limiter import acquire_slot, release_slot, wait_for_gap, retry_after_seconds
+except ImportError:  # pragma: no cover
+    def acquire_slot() -> None:
+        pass
+
+    def release_slot() -> None:
+        pass
+
+    def wait_for_gap() -> None:
+        pass
+
+    def retry_after_seconds(exc):
+        return None
 
 # pilot-bridge-reports talks to the v3 API with verification off; keep that
 # posture here rather than silently tightening it during the merge.
@@ -50,14 +81,109 @@ load_dotenv(secrets_dir / ".env")
 API_KEY = os.getenv("API_KEY")
 
 REQUEST_TIMEOUT = 60
-MAX_ATTEMPTS = 3
+# The same kind of ladder as the data downloads (sensor_data): 5 attempts,
+# 1-2-4-8 s with jitter, so a few seconds of "Database temporarily busy"
+# are waited out instead of withholding the report. A Retry-After from the
+# server is honoured up to MAX_RETRY_AFTER_SECONDS.
+MAX_ATTEMPTS = 5
 RETRY_SLEEP_SECONDS = 1
+MAX_RETRY_AFTER_SECONDS = 300
 
 # Status words that mean "healthy". Each checker adds its own Greek
 # variants on top; these are deliberately kept per-checker rather than
 # unified, because widening the set for a given quantity would flip real
 # report verdicts from FAIL to PASS.
 BASE_PASS_WORDS = ("ok", "pass", "good", "within")
+
+#: Status words of a BAD verdict (matched at the start of a word, accents and
+#: case ignored, so "below"/"flow" are not "low" and «ΕΚΤΟΣ» is «εκτός»).
+#: A status that is neither a pass word nor one of these is no verdict (None)
+#: and the report shows the server's own word.
+BAD_WORDS = ("bad", "fail", "low", "weak", "critical", "alarm", "outside", "out of",
+             "exceed", "abnormal", "anomal", "fault", "offline", "disconnect",
+             "warn", "poor", "degraded", "stale", "noisy", "saturat", "broken",
+             "κακ", "αδύναμ", "εκτός")
+#: Statuses that say there is nothing to judge. Checked before the pass
+#: words, so that no substring of them can ever read as healthy.
+NO_VERDICT_STATUSES = ("no_data", "no data", "nodata", "unknown", "unavailable",
+                       "not_configured", "not configured", "n/a", "none", "")
+#: Answers retried like a dropped connection (the server is busy or down).
+RETRY_STATUS = (429, 500, 502, 503, 504)
+
+#: The server's reasons for giving no verdict, in Greek for the report
+#: (Globiled's status_client.py, 03/11/2026).
+REASONS_EL = {
+    "no battery reading in the last 24 hours":
+        "Δεν υπάρχουν μετρήσεις μπαταρίας τις τελευταίες 24 ώρες",
+    "no recent acceleration reading":
+        "Δεν υπάρχουν πρόσφατες μετρήσεις επιτάχυνσης",
+    "acceleration configuration threshold is unavailable":
+        "Δεν είναι διαθέσιμη η ρύθμιση ορίου επιτάχυνσης",
+    "historical hpa classifier is not configured":
+        "Δεν είναι διαθέσιμο το μοντέλο αξιολόγησης επιτάχυνσης",
+}
+NO_VERDICT_DEFAULT = "Ο διακομιστής δεν έδωσε αξιολόγηση"
+
+
+def reason_text(reason) -> str:
+    """The server's reason for no verdict, in Greek. An English reason this
+    table does not know is not copied into a Greek report: a "no ...
+    reading" becomes «Δεν υπάρχουν πρόσφατες μετρήσεις», anything else the
+    general sentence (the original goes to the log)."""
+    text = str(reason or "").strip()
+    if not text:
+        return NO_VERDICT_DEFAULT
+    known = REASONS_EL.get(text.lower().rstrip("."))
+    if known:
+        return known
+    if re.search(r"[Α-Ωα-ωά-ώ]", text):
+        return text  # already Greek
+    if re.match(r"(?i)no\b.*\breading", text):
+        return "Δεν υπάρχουν πρόσφατες μετρήσεις"
+    return NO_VERDICT_DEFAULT
+
+
+def _plain(text: str) -> str:
+    """Lower case, accents removed («ΑΔΎΝΑΜΗ» -> «αδυναμη»)."""
+    decomposed = unicodedata.normalize("NFD", str(text).strip().lower())
+    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+
+
+def _has_word(text: str, words) -> bool:
+    """Any of `words` at the start of a word of `text` (both _plain)."""
+    return any(re.search(rf"(?<![^\W_]){re.escape(_plain(w))}", text) for w in words)
+
+
+def verdict_of(upstream: dict, pass_words: tuple[str, ...]) -> bool | None:
+    """True (healthy), False (bad) or None (the server gave no verdict)."""
+    if isinstance(upstream.get("ok"), bool):
+        return upstream["ok"]
+    status = upstream.get("status", "")
+    if not isinstance(status, str):
+        return None
+    s = _plain(status)
+    if s in NO_VERDICT_STATUSES or re.match(r"no\b.*\b(reading|data|measurement)", s):
+        return None
+    if re.search(r"\bnot\b", s) and _has_word(s, pass_words):
+        return False  # "not ok", "not good"
+    if _has_word(s, BAD_WORDS):
+        return False
+    if _has_word(s, pass_words):
+        return True
+    return None
+
+
+def unrecognised_status(upstream: dict) -> str | None:
+    """The server's status word when it is neither a verdict this module
+    knows nor a "nothing to judge" status, else None. The report then shows
+    that word instead of claiming the server gave no verdict."""
+    status = upstream.get("status")
+    if not isinstance(status, str):
+        return None
+    s = _plain(status)
+    if s in NO_VERDICT_STATUSES or re.match(r"no\b.*\b(reading|data|measurement)", s):
+        return None
+    return status.strip()
 
 
 def check_status(did: str, *, endpoint: str, log_label: str,
@@ -101,10 +227,17 @@ def check_status(did: str, *, endpoint: str, log_label: str,
     # Retry with backoff, as each per-checker copy did before the six were
     # merged into this module. The timeout is the addition: without one a
     # single unresponsive request hangs the whole report indefinitely.
+    # A 429/5xx answer is retried too (waiting out Retry-After when the
+    # server sends one); the last failure counts as a give-up, so a batch
+    # run sets the bridge aside and redoes it later.
     r = None
+    error = None
     sleep_for = RETRY_SLEEP_SECONDS
     for attempt in range(MAX_ATTEMPTS):
+        r, error = None, None
+        acquire_slot()
         try:
+            wait_for_gap()
             print(f"Checking {log_label} for DID: {did}")
             r = requests.post(
                 f"{API_ROOT}/{endpoint}",
@@ -116,16 +249,26 @@ def check_status(did: str, *, endpoint: str, log_label: str,
                 timeout=REQUEST_TIMEOUT,
                 verify=False,
             )
-            break
         except requests.RequestException as e:
-            if attempt < MAX_ATTEMPTS - 1:
-                print(f"{log_label} check retry {attempt + 1}/{MAX_ATTEMPTS}: {e}")
-                time.sleep(sleep_for)
-                sleep_for *= 2
-            else:
-                print(f"Error checking {log_label}: {e}")
-                note_gave_up()  # a batch run sets the bridge aside and redoes it later
-                return {"ok": False, "error": f"upstream error: {e}"}
+            error = e
+        finally:
+            release_slot()
+        if r is not None and r.status_code not in RETRY_STATUS:
+            break
+        what = error if r is None else f"HTTP {r.status_code}"
+        if attempt < MAX_ATTEMPTS - 1:
+            wait = retry_after_seconds(SimpleNamespace(response=r)) if r is not None else None
+            delay = sleep_for * random.uniform(0.5, 1.5)
+            if wait is not None:
+                delay = min(max(delay, wait), MAX_RETRY_AFTER_SECONDS)
+            print(f"{log_label} check retry {attempt + 1}/{MAX_ATTEMPTS}: {what}")
+            time.sleep(delay)
+            sleep_for *= 2
+        else:
+            print(f"Error checking {log_label}: {what}")
+            note_gave_up()  # a batch run sets the bridge aside and redoes it later
+            if r is None:
+                return {"ok": False, "error": f"upstream error: {error}"}
 
     if r.status_code != 200:
         return {"ok": False, "status_code": r.status_code, "body": r.text}
@@ -133,7 +276,12 @@ def check_status(did: str, *, endpoint: str, log_label: str,
     try:
         upstream = r.json()
     except ValueError:
-        upstream = {}
+        upstream = None
+    # A 200 that is not an answer: a failed check, not a verdict.
+    if not isinstance(upstream, dict) or upstream.get("error"):
+        detail = upstream.get("error") if isinstance(upstream, dict) else type(upstream).__name__
+        print(f"{log_label} check: invalid response ({detail})")
+        return {"ok": False, "error": f"invalid response: {detail}"}
 
     print(f"{log_label} backend response: {upstream}")
     print(f"  - status: {upstream.get('status')}")
@@ -142,26 +290,28 @@ def check_status(did: str, *, endpoint: str, log_label: str,
         print(f"  - {field}: {upstream.get(field)}")
     print(f"  - latest_time: {upstream.get('latest_time')}")
 
-    status = upstream.get("status", "")
     latest = upstream.get("latest", "")
     latest_time = upstream.get("latest_time", "")
 
     # Verdict first, sentence second -- see the docstring.
-    if isinstance(upstream.get("ok"), bool):
-        passed = upstream["ok"]
-    elif isinstance(status, str):
-        s = status.lower()
-        passed = any(word in s for word in pass_words)
-    else:
-        passed = False
-
-    explain = (explain_good if passed else explain_bad).format(latest=latest)
-
-    return {
-        "ok": passed,
+    verdict = verdict_of(upstream, pass_words)
+    result = {
+        "ok": verdict is True,
+        "verdict": verdict,
         "raw": upstream,
         "latest_time": latest_time,
-        "explain": explain,
         "metrics": {name: round_value(upstream.get(field, ""))
                     for name, field in metrics},
     }
+    if verdict is None:
+        if upstream.get("reason"):
+            print(f"  - reason: {upstream.get('reason')}")
+        word = unrecognised_status(upstream)
+        if word and not upstream.get("reason"):
+            print(f"  ! status not recognised: {word!r}")
+            result["reason"] = result["explain"] = f"Απάντηση του διακομιστή: «{word}»"
+        else:
+            result["reason"] = result["explain"] = reason_text(upstream.get("reason"))
+    else:
+        result["explain"] = (explain_good if verdict else explain_bad).format(latest=latest)
+    return result

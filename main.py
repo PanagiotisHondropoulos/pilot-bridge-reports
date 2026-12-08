@@ -54,6 +54,7 @@ from bridge_info import (
 
 from sensor_data import process_all_sensor_data
 from report_batch import run_with_deferral, download_failures, save_docx_atomically
+import report_stamp                    # which code produced the report (docx properties)
 from battery_checker import check_battery
 from signal_checker import check_signal
 from strain_checker import check_strain
@@ -219,7 +220,23 @@ def _checked_bad(result: dict) -> bool:
     as "—  N/A  Ο έλεγχος δεν ολοκληρώθηκε", so a weak battery looked like a
     server error and its voltage was lost (Globiled review, 03/11/2026)."""
     r = result or {}
-    return (not r.get("ok")) and "metrics" in r and not r.get("error") and not r.get("status_code")
+    # Since 08/12/2026 a result carries "verdict" (True/False/None); only an
+    # explicit False is a bad reading. None -- the server gave no verdict,
+    # e.g. "no_data" for a device with no recent reading -- is N/A with the
+    # server's reason (_checked_unknown). A result without the key is read
+    # the old way.
+    return ((not r.get("ok")) and "metrics" in r and not r.get("error")
+            and not r.get("status_code") and r.get("verdict", False) is False)
+
+
+def _checked_unknown(result: dict) -> bool:
+    """True when the check ran but the server gave no verdict (status
+    "no_data" and the like): the row shows the value and time if any,
+    «N/A» and the reason, never «ΑΔΥΝΑΜΗ»/«Κακή» (Globiled's three-state
+    status check of 03/11/2026, ported 08/12/2026)."""
+    r = result or {}
+    return ("verdict" in r and r["verdict"] is None and "metrics" in r
+            and not r.get("error") and not r.get("status_code"))
 
 
 def _explain_words(result: dict) -> str:
@@ -242,6 +259,8 @@ def _check_failure_text(result: dict) -> str:
         return "Ο διακομιστής δεν απάντησε εγκαίρως· ο έλεγχος δεν ολοκληρώθηκε"
     if low.startswith("upstream error"):
         return "Δεν ήταν δυνατή η επικοινωνία με τον διακομιστή· ο έλεγχος δεν ολοκληρώθηκε"
+    if low.startswith("invalid response"):
+        return "Ο διακομιστής δεν έδωσε έγκυρη απάντηση· ο έλεγχος δεν ολοκληρώθηκε"
     if (result or {}).get("status_code") or low.startswith("http"):
         return "Σφάλμα του διακομιστή κατά τον έλεγχο· η κατάσταση δεν είναι διαθέσιμη"
     return "Ο έλεγχος δεν ολοκληρώθηκε· η κατάσταση δεν είναι διαθέσιμη"
@@ -336,8 +355,13 @@ def _batch_check_sensors(sensors: list, check_fn, precomputed: dict | None = Non
     return results
 
 
-def _run_all_checkers(sensors: list) -> dict[str, dict]:
+def _run_all_checkers(sensors: list, skip: tuple[str, ...] = ()) -> dict[str, dict]:
     """Run battery, strain, hpa, charge, and wls checkers in parallel.
+
+    `skip` names checkers whose results the report will not use: the strain
+    and HPA tables show the 14:00 values when the series gave any. Running
+    them anyway cost requests, and a server failure in one of them withheld
+    the report (a give-up counts as missing data).
 
     Returns dict keyed by checker name, each value is a {did: result} mapping.
     """
@@ -349,13 +373,11 @@ def _run_all_checkers(sensors: list) -> dict[str, dict]:
 
     results: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=5) as ex:
-        futures = {
-            ex.submit(_batch_check_sensors, sensors, check_battery): "battery",
-            ex.submit(_batch_check_sensors, strain_sensors, check_strain): "strain",
-            ex.submit(_batch_check_sensors, accel_only, check_hpa): "hpa",
-            ex.submit(_batch_check_sensors, gw_sensors, check_charge): "charge",
-            ex.submit(_batch_check_sensors, wl_sensors, check_wls): "wls",
-        }
+        jobs = {"battery": (sensors, check_battery), "strain": (strain_sensors, check_strain),
+                "hpa": (accel_only, check_hpa), "charge": (gw_sensors, check_charge),
+                "wls": (wl_sensors, check_wls)}
+        futures = {ex.submit(_batch_check_sensors, group, fn): key
+                   for key, (group, fn) in jobs.items() if key not in skip}
         for f in as_completed(futures):
             key = futures[f]
             try:
@@ -914,12 +936,17 @@ def generate_bridge_docx(
         tags[_width_tag] = re.sub(r"\s*(μέτρα|μέτρο|μ\.?|m\.?)\s*$", "", tags[_width_tag], flags=re.IGNORECASE)
 
     out_path = out_dir / f"{code_name}.docx"
+    # The cover goes to a temporary name; <code>.docx appears only with the
+    # finished chapter (save_docx_atomically below). A run killed or failing
+    # between the two used to leave the cover alone under the final name,
+    # which the next region run reused as a finished chapter.
+    cover_path = out_dir / f".{code_name}.cover.docx"
     try:
-        render_docx(template, tags, out_path)
+        render_docx(template, tags, cover_path)
     except Exception as exc:
         print(f"     ! render failed ({type(exc).__name__}): {exc}")
         return None
-    print(f"     saved {out_path}")
+    print(f"     cover rendered ({cover_path.name})")
 
     safe_name = safe_filename(code_name)
     graphs_dir = Path("graphs") / safe_name
@@ -949,11 +976,13 @@ def generate_bridge_docx(
     # Fast-skip: bridge has no sensors → save early, no heavy processing
     if not all_sensors:
         print(f"     ! No sensors found for {code_name}, skipping data processing")
-        doc = Document(str(out_path))
+        doc = Document(str(cover_path))
+        cover_path.unlink(missing_ok=True)
         _set_doc_font(doc)
         p = doc.add_paragraph("Η γέφυρα δεν διαθέτει αισθητήρες. Δεν υπάρχουν διαθέσιμα δεδομένα.")
         add_ellada2_logo(doc)
-        doc.save(str(out_path))
+        report_stamp.stamp(doc, "Pilot")
+        save_docx_atomically(doc, out_path)
         try:
             _copy_to_pilot_reports_dir(out_path, region_code)
         except Exception as e:
@@ -1017,7 +1046,8 @@ def generate_bridge_docx(
     print(f"     accel_stats_csv: {accel_stats_csv} (exists={accel_stats_csv.exists()})")
     print(f"     temp_stats_csv: {temp_stats_csv} (exists={temp_stats_csv.exists()})")
 
-    doc = Document(str(out_path))
+    doc = Document(str(cover_path))
+    cover_path.unlink(missing_ok=True)  # in memory now; saved under out_path at the end
     _set_doc_font(doc)
 
     # Πλαίσιο ερμηνείας + Συντελεστές: sections 1 and 2, ahead of the
@@ -1038,7 +1068,9 @@ def generate_bridge_docx(
         print("     ! no heading found; Πλαίσιο ερμηνείας/Συντελεστές not inserted")
 
     # Pre-fetch all checker results in parallel (avoids sequential API calls)
-    checker_results = _run_all_checkers(all_sensors) if all_sensors else {}
+    # The strain/HPA checks only when their table will not show 14:00 values.
+    _skip = tuple(k for k, v in (("strain", strain_14h_values), ("hpa", hpa_14h_values)) if v)
+    checker_results = _run_all_checkers(all_sensors, skip=_skip) if all_sensors else {}
 
     for fn, kwargs in [
         (add_deformation_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, stats_csv=stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number, fetch_failed=strain_fetch_failed)),
@@ -1100,12 +1132,14 @@ def generate_bridge_docx(
         print(f"     [NOT ISSUED] {out_path.name}: data missing ({failed_downloads} failed "
               f"download(s); {which}); report not saved. Run it again later.")
         try:
+            # An earlier run's chapter would be reused as if it were this one.
             out_path.unlink(missing_ok=True)
         except OSError as exc:
-            print(f"     ! could not remove the partial {out_path.name}: {exc}")
+            print(f"     ! could not remove the earlier {out_path.name}: {exc}")
         return None
 
     add_ellada2_logo(doc)
+    print(f"     Version: {report_stamp.stamp(doc, 'Pilot')}")
     try:
         save_docx_atomically(doc, out_path)
     except Exception as exc:  # noqa: BLE001 - a failed save is not a report
@@ -2194,6 +2228,11 @@ def add_battery_section_to_docx(
                     status = "ΑΔΥΝΑΜΗ"
                     comments = _explain_words(result)
                     latest_time = result.get("latest_time", "")
+                elif _checked_unknown(result):
+                    voltage = result.get("metrics", {}).get("Battery Voltage") or "—"
+                    status = "N/A"
+                    comments = result.get("reason") or _check_failure_text(result)
+                    latest_time = result.get("latest_time", "")
                 else:
                     voltage = "—"
                     status = "N/A"
@@ -2313,6 +2352,11 @@ def add_signal_section_to_docx(
                     status = "Κακό"
                     comments = _explain_words(result)
                     latest_time = result.get("latest_time", "")
+                elif _checked_unknown(result):
+                    rssi = result.get("metrics", {}).get("RSSI", "")
+                    status = "N/A"
+                    comments = result.get("reason") or _check_failure_text(result)
+                    latest_time = result.get("latest_time", "")
                 else:
                     rssi = ""
                     status = "N/A"
@@ -2375,7 +2419,7 @@ def add_strain_section_to_docx(
     """Append section 1.4.4 (strain quality table) at end of document body.
     Only processes sensors with type 'strain' (SG sensors).
 
-    If strain_14h is provided (from temp-compensated chart generation),
+    If strain_14h is provided (the cleaned strain series, not compensated),
     uses the 14:00 pilot-end-day values instead of calling check_strain API.
     """
     from datetime import datetime
@@ -2437,8 +2481,16 @@ def add_strain_section_to_docx(
                     v14 = strain_14h[sensor_name]
                     strain_value = v14.get("strain", "")
                     latest_time = v14.get("timestamp", "")
-                    status = "Καλή"
-                    comments = f"Μέτρηση 14:00 (compensated)"
+                    # As for the accelerometers: a sample, not an assessment
+                    # (it used to say «Καλή», even with no value: ΗΠΕ_001_ΑΡΑ SG-03).
+                    status = "N/A"
+                    if str(strain_value).strip() in ("", "nan", "None"):
+                        comments = "Δεν υπάρχει τιμή κοντά στις 14:00 της τελευταίας ημέρας"
+                    else:
+                        # The value is the cleaned strain, not the compensated
+                        # series (sensor_data: s_df, not comp_resp).
+                        comments = ("Ιστορική μέτρηση κοντά στις 14:00 (χωρίς αντιστάθμιση θερμοκρασίας)· "
+                                    "δεν έγινε αξιολόγηση ποιότητας")
                 elif use_14h:
                     # Values come from the fetched series and this sensor has none:
                     # say whether its fetch failed or the series is simply empty.
@@ -2462,6 +2514,11 @@ def add_strain_section_to_docx(
                         strain_value = result.get("metrics", {}).get("Strain", "")
                         status = "Κακή"
                         comments = _explain_words(result)
+                        latest_time = result.get("latest_time", "")
+                    elif _checked_unknown(result):
+                        strain_value = result.get("metrics", {}).get("Strain", "")
+                        status = "N/A"
+                        comments = result.get("reason") or _check_failure_text(result)
                         latest_time = result.get("latest_time", "")
                     else:
                         strain_value = ""
@@ -2588,8 +2645,14 @@ def add_hpa_section_to_docx(
                     v14 = hpa_14h[sensor_name]
                     hpa_value = v14.get("hpa", "")
                     latest_time = v14.get("timestamp", "")
-                    status = "Καλή"
-                    comments = f"Μέτρηση 14:00 (raw)"
+                    # Nothing assessed this value: it is the raw sample nearest
+                    # 14:00. It used to be labelled «Καλή» regardless, even when
+                    # empty (Globiled's fix of 03/11/2026, ported 08/12/2026).
+                    status = "N/A"
+                    if str(hpa_value).strip() in ("", "nan", "None"):
+                        comments = "Δεν υπάρχει τιμή κοντά στις 14:00 της τελευταίας ημέρας"
+                    else:
+                        comments = "Ιστορική μέτρηση κοντά στις 14:00 (raw)· δεν έγινε αξιολόγηση ποιότητας"
                 elif use_14h:
                     # Values come from the fetched series and this sensor has none:
                     # say whether its fetch failed or the series is simply empty.
@@ -2613,6 +2676,11 @@ def add_hpa_section_to_docx(
                         hpa_value = result.get("metrics", {}).get("HPA", "")
                         status = "Κακή"
                         comments = _explain_words(result)
+                        latest_time = result.get("latest_time", "")
+                    elif _checked_unknown(result):
+                        hpa_value = result.get("metrics", {}).get("HPA", "")
+                        status = "N/A"
+                        comments = result.get("reason") or _check_failure_text(result)
                         latest_time = result.get("latest_time", "")
                     else:
                         hpa_value = ""
@@ -2743,6 +2811,11 @@ def add_charge_section_to_docx(
                 charge_value = result.get("metrics", {}).get("Charge", "")
                 status = "Κακή"
                 comments = _explain_words(result)
+                latest_time = result.get("latest_time", "")
+            elif _checked_unknown(result):
+                charge_value = result.get("metrics", {}).get("Charge", "")
+                status = "N/A"
+                comments = result.get("reason") or _check_failure_text(result)
                 latest_time = result.get("latest_time", "")
             else:
                 charge_value = ""
@@ -2875,6 +2948,12 @@ def add_wls_section_to_docx(
                 latest = result.get("metrics", {}).get("Latest", "")
                 status = "Κακή"
                 comments = _explain_words(result)
+                latest_time = result.get("latest_time", "")
+            elif _checked_unknown(result):
+                water_level = result.get("metrics", {}).get("Water Level", "")
+                latest = result.get("metrics", {}).get("Latest", "")
+                status = "N/A"
+                comments = result.get("reason") or _check_failure_text(result)
                 latest_time = result.get("latest_time", "")
             else:
                 water_level = ""
@@ -3163,6 +3242,7 @@ def generate_report(
         append_docx_to(main_doc, bridge_doc)
 
     add_ellada2_logo(main_doc)
+    report_stamp.stamp(main_doc, "Pilot")
     main_doc.save(str(out_path))
     try:
         _copy_to_pilot_reports_dir(out_path)
