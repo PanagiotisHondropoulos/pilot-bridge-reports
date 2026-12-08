@@ -106,7 +106,10 @@ BAD_WORDS = ("bad", "fail", "low", "weak", "critical", "alarm", "outside", "out 
 #: Statuses that say there is nothing to judge. Checked before the pass
 #: words, so that no substring of them can ever read as healthy.
 NO_VERDICT_STATUSES = ("no_data", "no data", "nodata", "unknown", "unavailable",
-                       "not_configured", "not configured", "n/a", "none", "")
+                       "not_configured", "not configured", "n/a", "none", "",
+                       # A device the server cannot type (code_name "Unknown"):
+                       # 4 rows in the Epirus run of 08/12/2026.
+                       "undefined", "null", "nan")
 #: Answers retried like a dropped connection (the server is busy or down).
 RETRY_STATUS = (429, 500, 502, 503, 504)
 

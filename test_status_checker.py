@@ -53,7 +53,7 @@ class VerdictTests(unittest.TestCase):
         self.assertIs(v("bad"), False)
         self.assertIs(v("κακή"), False)
         self.assertIs(v("low_battery"), False)
-        for none in ("no_data", "unknown", "", "something new"):
+        for none in ("no_data", "unknown", "", "something new", "undefined"):
             self.assertIsNone(v(none), none)
 
     def test_words_ignore_accents_and_match_whole_words(self):

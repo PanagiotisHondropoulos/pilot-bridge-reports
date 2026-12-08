@@ -612,6 +612,36 @@ def _download_image(url: str, timeout: int = 30) -> io.BytesIO | None:
         return None
 
 
+def _add_picture_safely(run, image_buf, width) -> bool:
+    """run.add_picture, and when python-docx does not recognise the file,
+    the same picture re-encoded by Pillow. Many bridge photos on the
+    Bridges server are ordinary JPEGs that python-docx still refuses
+    (UnrecognizedImageError, no message): 11 of the 16 Epirus bridges on
+    08/12/2026, which then showed «[Η εικόνα δεν είναι διαθέσιμη]".
+    Bimonthly normalises its photos the same way. False when neither works."""
+    try:
+        image_buf.seek(0)
+        run.add_picture(image_buf, width=width)
+        return True
+    except Exception as first:
+        try:
+            from PIL import Image as _PILImage
+            image_buf.seek(0)
+            img = _PILImage.open(image_buf)
+            fmt = "PNG" if (img.format or "").upper() == "PNG" else "JPEG"
+            if fmt == "JPEG" and img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            clean = io.BytesIO()
+            img.save(clean, format=fmt, **({"quality": 90} if fmt == "JPEG" else {}))
+            clean.seek(0)
+            run.add_picture(clean, width=width)
+            return True
+        except Exception as second:
+            print(f"     ! failed to add image: {type(first).__name__} {first}; "
+                  f"re-encoded: {type(second).__name__} {second}")
+            return False
+
+
 def _replace_image_placeholders(doc, tags: Dict[str, str]) -> None:
     """Find {BRIDGE_INFO_IMAGE} placeholders and replace with the actual image.
 
@@ -630,12 +660,8 @@ def _replace_image_placeholders(doc, tags: Dict[str, str]) -> None:
             run.text = ""
 
         if image_buf:
-            image_buf.seek(0)
             run = paragraph.runs[0] if paragraph.runs else paragraph.add_run()
-            try:
-                run.add_picture(image_buf, width=Cm(15))
-            except Exception as exc:
-                print(f"     ! failed to add image: {exc}")
+            if not _add_picture_safely(run, image_buf, Cm(15)):
                 run.text = "[Η εικόνα δεν είναι διαθέσιμη]"
 
 
@@ -2118,10 +2144,7 @@ def add_influence_lines_section_to_docx(
         image_buf = _download_image(plot_url) if plot_url else None
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        if image_buf:
-            image_buf.seek(0)
-            p.add_run().add_picture(image_buf, width=Inches(5.5))
-        else:
+        if not (image_buf and _add_picture_safely(p.add_run(), image_buf, Inches(5.5))):
             p.add_run("[Η εικόνα δεν είναι διαθέσιμη]")
 
         if report_text:

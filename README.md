@@ -175,6 +175,12 @@ python region_report.py --bridges bridges.txt --template template.docx
   assembled: `region_report.py` then exits with code 2 and a previous `region_<code>.docx` is
   renamed `region_<code>_ΠΡΟΗΓΟΥΜΕΝΗ.docx`, so that it is not taken for this run's report.
   The app's Pilot region report follows the same rule.
+- **Bridge photos python-docx refuses are re-encoded** (08/12/2026, `main._add_picture_safely`).
+  Many photos on the Bridges server are ordinary JPEGs that python-docx still rejects
+  (`UnrecognizedImageError`); 11 of the 16 Epirus bridges showed «[Η εικόνα δεν είναι
+  διαθέσιμη]» instead of their photo. The picture is now re-encoded with Pillow and inserted
+  (the influence-line plot too), as Bimonthly already did. A server status `undefined` (a
+  device the server cannot type) counts as no verdict.
 - **A chapter file exists only when finished.** `generate_bridge_docx` renders the cover to
   `.<code>.cover.docx` and writes `<code>.docx` only at the end (`save_docx_atomically`).
   Before, the cover was written under the final name first, so a run that stopped half way
