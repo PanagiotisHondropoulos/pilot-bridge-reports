@@ -175,12 +175,48 @@ python region_report.py --bridges bridges.txt --template template.docx
   assembled: `region_report.py` then exits with code 2 and a previous `region_<code>.docx` is
   renamed `region_<code>_ΠΡΟΗΓΟΥΜΕΝΗ.docx`, so that it is not taken for this run's report.
   The app's Pilot region report follows the same rule.
-- **Bridge photos python-docx refuses are re-encoded** (08/12/2026, `main._add_picture_safely`).
-  Many photos on the Bridges server are ordinary JPEGs that python-docx still rejects
-  (`UnrecognizedImageError`); 11 of the 16 Epirus bridges showed «[Η εικόνα δεν είναι
-  διαθέσιμη]» instead of their photo. The picture is now re-encoded with Pillow and inserted
-  (the influence-line plot too), as Bimonthly already did. A server status `undefined` (a
-  device the server cannot type) counts as no verdict.
+- **Bridge photos python-docx refuses are re-encoded** (08/12/2026, `bridge_common/docx_pictures.py`).
+  python-docx recognises a JPEG only by "JFIF" or "Exif" at byte 6; photos saved by Adobe software
+  start with an "Adobe" segment and were rejected: 11 of the 16 Epirus bridges showed «[Η εικόνα δεν
+  είναι διαθέσιμη]». The photo, the influence-line plot and the logos now go in through the shared
+  module, which re-encodes such a picture with Pillow. A server status `undefined` (a device the
+  server cannot type) counts as no verdict.
+- **Each bridge is its own chapter in a region report** (08/12/2026, `region_report._renumber_bridge_chapter`).
+  Every bridge heading read «1.», because the lookup ran before the opening chapters were stripped
+  and matched «1. Πλαίσιο ερμηνείας…» instead; region reports made in the app also kept «1.x» on
+  every subheading. The heading and the numbered subheadings now take the bridge's place in the
+  region (1–16 for Epirus), whichever number the chapter was generated with. Test:
+  `test_region_numbering.py`.
+- **Typos in the region introduction fixed** (08/12/2026, `region_template.docx`): «της εγκατάστασης
+  του συστήματος», «λειτουργίας» (×2), «εγκαταστάθηκαν», «αυξημένο όγκο», «καθώς και η επαλήθευση»,
+  «τις μετρήσεις», «την επιτάχυνση», Greek «Το» for a Latin «T», «την αξιολόγηση», «την αδιάλειπτη»,
+  «την τυπική», «οι παράμετροι αυτές», five stray commas, two double spaces, «SenScope»;
+  `template.docx`: «Πίνακας 1: Γενικά στοιχεία» without the space before the colon; `main.py`:
+  «εκτός αν υπάρξει υπέρβαση», «τρεις», «ελήφθη», «στα οποία σημειώθηκε υπέρβαση», «τα τέσσερα
+  σημαντικότερα Γεγονότα», «κατά τη διάρκεια της περιόδου», «Ώρα» for «Time» in the strain quality
+  table; «Αισθητήρας» with its accent in the acceleration table (`sensor_data.py`,
+  `bridge_common/accel_fetcher.py`).
+- **The «14:00» values: Greek time, last day only, zero shown** (08/12/2026, `sensor_data.py`, `main.py`).
+  Strain took 14:00 in the computer's own time zone (a naive `.timestamp()`) and acceleration 14:00
+  UTC; both are now 14:00 Europe/Athens on the last pilot day, and the times in the quality tables
+  are Greek time (they were UTC, unlabelled: «10:59» next to «κοντά στις 14:00»). The accelerometer
+  search had no last-day limit: ΗΠΕ_016_ΒΩΒ AC-01, silent after 17/03, showed a 17/03 sample for a
+  period ending 28/04; now it says there is no value near 14:00 of the last day. A strain reading of
+  exactly 0.000 με was shown as an empty cell (ΗΠΕ_001_ΑΡΑ SG-03).
+  The accelerometer value is the mean of the burst samples that share the nearest timestamp: the
+  server returns them in any order, and two runs of the same data differed by up to 0.6 mg.
+- **Water-level sensors without a chart say so** (08/12/2026): «Οι καταγραφές στάθμης υδάτων δεν
+  ήταν διαθέσιμες κατά τη σύνταξη της αναφοράς», instead of «Παρακάτω παρουσιάζονται…» followed by
+  nothing. They need the portal login: the app passes its own, and a command-line run now takes it
+  from the app's `credentials.json` when RESENSYS_USERNAME / RESENSYS_PASSWORD are not set
+  (`bridge_common/resensys_hosts.py`); before, a command-line run had none of these charts.
+- **Do not run the same bridges from the app and the command line at once**: both use
+  `Pilot/graphs/<bridge>` and one clears the other's charts (ΗΠΕ_002_ΑΝΝ SG-03 lost its three
+  charts on 08/12/2026).
+- **Region chapters keep the order the bridges were asked for** in the app (08/12/2026,
+  `GUI_Smart_Bridges/bridge_report_adapter.py`): a bridge set aside and retried used to come last.
+- **Bridge headings keep their formatting** when renumbered (only the number changes; they stay
+  black Arial).
 - **A chapter file exists only when finished.** `generate_bridge_docx` renders the cover to
   `.<code>.cover.docx` and writes `<code>.docx` only at the end (`save_docx_atomically`).
   Before, the cover was written under the final name first, so a run that stopped half way

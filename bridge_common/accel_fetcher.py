@@ -356,7 +356,7 @@ def process_bridge_acceleration(
             daily_var = max_val - min_val
 
             rows.append({
-                'Αισθητηρας': code,
+                'Αισθητήρας': code,
                 'Άξονας': axis,
                 'Μέσος όρος (mg)': round(mean_val, 2),
                 'Ελάχιστη τιμή (mg)': round(min_val, 2),

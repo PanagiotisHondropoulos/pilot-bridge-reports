@@ -55,6 +55,7 @@ from bridge_info import (
 from sensor_data import process_all_sensor_data
 from report_batch import run_with_deferral, download_failures, gave_up_count, save_docx_atomically
 import report_stamp                    # which code produced the report (docx properties)
+import docx_pictures                  # pictures python-docx refuses, re-encoded (bridge_common)
 from battery_checker import check_battery
 from signal_checker import check_signal
 from strain_checker import check_strain
@@ -91,7 +92,7 @@ def add_ellada2_logo(doc, width=Cm(8.9)) -> None:
         return
     para = doc.add_paragraph()
     para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    para.add_run().add_picture(str(ELLADA2_LOGO_PATH), width=width)
+    docx_pictures.add_picture(para.add_run(), ELLADA2_LOGO_PATH, width=width)
 
 
 def _strip_trailing_logo(source) -> None:
@@ -613,33 +614,16 @@ def _download_image(url: str, timeout: int = 30) -> io.BytesIO | None:
 
 
 def _add_picture_safely(run, image_buf, width) -> bool:
-    """run.add_picture, and when python-docx does not recognise the file,
-    the same picture re-encoded by Pillow. Many bridge photos on the
-    Bridges server are ordinary JPEGs that python-docx still refuses
-    (UnrecognizedImageError, no message): 11 of the 16 Epirus bridges on
-    08/12/2026, which then showed «[Η εικόνα δεν είναι διαθέσιμη]".
-    Bimonthly normalises its photos the same way. False when neither works."""
+    """The picture into ``run`` through bridge_common's docx_pictures, which
+    re-encodes what python-docx refuses: many bridge photos on the Bridges
+    server are JPEGs saved by Adobe software (11 of the 16 Epirus bridges on
+    08/12/2026). False, with the reason printed, when even that fails."""
     try:
-        image_buf.seek(0)
-        run.add_picture(image_buf, width=width)
+        docx_pictures.add_picture(run, image_buf, width=width)
         return True
-    except Exception as first:
-        try:
-            from PIL import Image as _PILImage
-            image_buf.seek(0)
-            img = _PILImage.open(image_buf)
-            fmt = "PNG" if (img.format or "").upper() == "PNG" else "JPEG"
-            if fmt == "JPEG" and img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-            clean = io.BytesIO()
-            img.save(clean, format=fmt, **({"quality": 90} if fmt == "JPEG" else {}))
-            clean.seek(0)
-            run.add_picture(clean, width=width)
-            return True
-        except Exception as second:
-            print(f"     ! failed to add image: {type(first).__name__} {first}; "
-                  f"re-encoded: {type(second).__name__} {second}")
-            return False
+    except Exception as exc:
+        print(f"     ! failed to add image: {type(exc).__name__} {exc}")
+        return False
 
 
 def _replace_image_placeholders(doc, tags: Dict[str, str]) -> None:
@@ -785,7 +769,7 @@ def add_strain_appendix_section_to_docx(
                 figure_num = _next_figure_number(counter, figure_num)
                 run = caption.add_run(
                     f"Σχήμα {figure_num}: Καθημερινές μετρήσεις θερμοκρασίας κατά τη διάρκεια "
-                    f"περιόδου παρακολούθησης (Αισθητήρας: {sensor_name})"
+                    f"της περιόδου παρακολούθησης (Αισθητήρας: {sensor_name})"
                 )
                 run.italic = True
                 run.font.size = Pt(10)
@@ -1526,7 +1510,7 @@ def add_temperature_section_to_docx(
             figure_num = _next_figure_number(counter, figure_num)
             run = caption.add_run(
                 f"Σχήμα {figure_num}: Καθημερινές μετρήσεις θερμοκρασίας κατά τη διάρκεια "
-                f"περιόδου παρακολούθησης (Αισθητήρας: {sensor_name})"
+                f"της περιόδου παρακολούθησης (Αισθητήρας: {sensor_name})"
             )
             run.italic = True
             run.font.size = Pt(10)
@@ -1630,7 +1614,7 @@ def add_acceleration_section_to_docx(
     ins(p)
 
     p = doc.add_paragraph(
-        "Οι μη επεξεργασμένες καταγραφές της επιτάχυνσης δίνονται παρακάτω για κάθε συσκευή για τους τρείς άξονες. Οι επιταχυνσιογράφοι, βρίσκονται σε κατάσταση αναμονής (idle mode) και ενεργοποιούνται κάθε 5 ώρες, εκτός υπάρχει υπέρβαση του προκαθορισμένου επιπέδου ενεργοποίησης (trigger level)."
+        "Οι μη επεξεργασμένες καταγραφές της επιτάχυνσης δίνονται παρακάτω για κάθε συσκευή για τους τρεις άξονες. Οι επιταχυνσιογράφοι βρίσκονται σε κατάσταση αναμονής (idle mode) και ενεργοποιούνται κάθε 5 ώρες, εκτός αν υπάρξει υπέρβαση του προκαθορισμένου επιπέδου ενεργοποίησης (trigger level)."
     )
     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     ins(p)
@@ -1710,6 +1694,19 @@ def add_wls_raw_section_to_docx(
         print(f"  [OK] Added WLS raw section (no sensors)")
         return
 
+    wls_charts = sorted(graphs_dir.glob("*_wls.png")) if graphs_dir.exists() else []
+    if not wls_charts:
+        # The sensors exist but no chart was drawn (no portal login, or the
+        # portal had nothing): say so, instead of announcing charts that do
+        # not follow (before 08/12/2026).
+        p = doc.add_paragraph(
+            "Οι καταγραφές στάθμης υδάτων δεν ήταν διαθέσιμες κατά τη σύνταξη της αναφοράς."
+        )
+        ins(p)
+        add_page_break(doc)
+        print("  [OK] Added WLS raw section (sensors, but no chart)")
+        return
+
     p = doc.add_paragraph(
         "Παρακάτω παρουσιάζονται οι καταγραφές στάθμης υδάτων που καταγράφηκαν "
         "κατά την περίοδο της Πιλοτικής Λειτουργίας."
@@ -1719,8 +1716,7 @@ def add_wls_raw_section_to_docx(
     p = doc.add_paragraph()
     ins(p)
 
-    if graphs_dir.exists():
-        wls_charts = sorted(graphs_dir.glob("*_wls.png"))
+    if wls_charts:
         figure_num = 0  # used only without a counter
         for chart_path in wls_charts:
             sensor_name = chart_path.stem.replace("_wls", "")
@@ -1820,10 +1816,10 @@ def add_processed_data_section_to_docx(
         p = doc.add_paragraph(
             "Στα παρακάτω διαγράμματα παρουσιάζονται οι χρονοσειρές των μετρήσεων παραμόρφωσης και η "
             "αντίστοιχη διόρθωσή τους ως προς την θερμοκρασία. Από τα διαγράμματα έχει αφαιρεθεί η τιμή της "
-            "παραμόρφωσης αναφοράς ε0, η οποία λήφθηκε ίση με την τιμή της παραμόρφωσης λίγο πριν την "
+            "παραμόρφωσης αναφοράς ε0, η οποία ελήφθη ίση με την τιμή της παραμόρφωσης λίγο πριν την "
             "έναρξη της δοκιμαστικής φόρτισης. Για την διόρθωση ως προς την θερμοκρασία θεωρήθηκε ως θερμοκρασία αναφοράς, η τιμή Τ0, που ήταν η θερμοκρασία κατά την δοκιμαστική φόρτιση. "
             "Τα διορθωμένα σήματα έχουν ομαλοποιηθεί με την χρήση του κυλιόμενου μέσου (rolling average). Η σύγκριση των δύο καμπυλών επιτρέπει την αξιολόγηση της "
-            "ποιότητας των αρχικών δεδομένων και αναδεικνύει την επίδραση της θερμοκρασίας και του θορύβου στις καταγραφές των αισθητήρων"
+            "ποιότητας των αρχικών δεδομένων και αναδεικνύει την επίδραση της θερμοκρασίας και του θορύβου στις καταγραφές των αισθητήρων."
         )
         p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
         ins(p)
@@ -1882,13 +1878,13 @@ def add_processed_data_section_to_docx(
     if has_charts:
         p = doc.add_paragraph(
             "Κατά την διάρκεια της περιόδου παρακολούθησης αναγνωρίζονται τα «Γεγονότα» (events), που έλαβαν "
-            "χώρα ως τμήματα των σημάτων επιτάχυνσης που είχαμε υπέρβαση ενός κατωφλιού που ορίζεται ως το επίπεδο "
+            "χώρα ως τμήματα των σημάτων επιτάχυνσης στα οποία σημειώθηκε υπέρβαση ενός κατωφλιού που ορίζεται ως το επίπεδο "
             "ενεργοποίησης (trigger level) κάθε αισθητήρα. Τα κομμάτια αυτά του σήματος αναγνωρίζονται "
             "εφαρμόζοντας έναν αλγόριθμο που εντοπίζει τα ενεργά τμήματα με ένα κινούμενο παράθυρο (moving window) "
             "που αναγνωρίζει τα σημεία που στο σήμα υπάρχει σημαντική ενέργεια. "
             "Στα παρακάτω διαγράμματα παρουσιάζονται οι καταγραφές επιτάχυνσης υψηλής συχνότητας ανά αισθητήρα κατά την περίοδο της Πιλοτικής Λειτουργίας. "
             "Για κάθε αισθητήρα σημειώνεται η κορυφαία τιμή επιτάχυνσης (Peak) που καταγράφηκε. "
-            "Εξετάζονται μόνο οι καταγραφές κατά τον άξονα Ζ που αντιστοιχούν σε φορτία κυκλοφορίας και δείχνονται τα τέσσερα σημαντικότερα συμβάντα Γεγονότα, για κάθε αισθητήρα επιτάχυνσης."
+            "Εξετάζονται μόνο οι καταγραφές κατά τον άξονα Ζ που αντιστοιχούν σε φορτία κυκλοφορίας και δείχνονται τα τέσσερα σημαντικότερα Γεγονότα για κάθε αισθητήρα επιτάχυνσης."
         )
         p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
         ins(p)
@@ -2462,7 +2458,7 @@ def add_strain_section_to_docx(
     p_cap.add_run(f"Πίνακας {table_num}: Τελευταίες τιμές παραμόρφωσης και δείκτες ποιότητας").italic = True
 
     # Create table with header row
-    headers = ["Αισθητήρας", "Site", "Time", "Τελευταία μέτρηση (με)", "Status", "Σχόλια"]
+    headers = ["Αισθητήρας", "Site", "Ώρα", "Τελευταία μέτρηση (με)", "Status", "Σχόλια"]
     table = doc.add_table(rows=1, cols=len(headers))
     table.style = "Table Grid"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -2566,12 +2562,15 @@ def add_strain_section_to_docx(
             row_cells[1].text = site_id
             row_cells[2].text = latest_time
             # Ensure strain values are rounded to 3 decimals (handle both string and numeric)
+            # A reading of exactly 0 is a value, not a blank (ΗΠΕ_001_ΑΡΑ SG-03,
+            # 21/06/2026: 0.000 με, shown empty before 08/12/2026).
+            has_value = strain_value is not None and str(strain_value).strip() not in ("", "nan", "None")
             try:
-                if strain_value:
+                if has_value:
                     strain_value = f"{float(strain_value):.3f}"
             except (ValueError, TypeError):
                 pass
-            row_cells[3].text = str(strain_value) if strain_value else ""
+            row_cells[3].text = str(strain_value) if has_value else ""
             row_cells[4].text = status
             row_cells[5].text = comments
 

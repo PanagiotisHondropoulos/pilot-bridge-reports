@@ -42,6 +42,7 @@ from docxcompose.composer import Composer
 import cover_page
 import report_preamble
 import report_stamp                    # which code produced the report (docx properties)
+import docx_pictures                  # pictures python-docx refuses, re-encoded (bridge_common)
 
 # ---------------------------------------------------------------------------
 # Re-use all helpers from main.py
@@ -209,7 +210,7 @@ def _replace_logos_in_doc(doc: Document, logo_path: Path) -> None:
             r.text = ""
         try:
             run = para.add_run()
-            logo = run.add_picture(str(logo_path))
+            logo = docx_pictures.add_picture(run, logo_path)
             # Constrain height to max 3.33 cm, keep width proportional
             max_height = Cm(3.33)
             if logo.height > max_height:
@@ -240,7 +241,7 @@ def _replace_ellada2_logo_in_doc(doc: Document) -> None:
             r.text = ""
         try:
             run = para.add_run()
-            run.add_picture(str(ELLADA2_LOGO_PATH), width=Cm(8.9))
+            docx_pictures.add_picture(run, ELLADA2_LOGO_PATH, width=Cm(8.9))
             replaced += 1
             print(f"  [OK] Replaced {{ELLADA2_LOGO}} placeholder {replaced} with Ellada 2.0 logo")
         except Exception as exc:
@@ -270,25 +271,65 @@ def _add_b_heading(doc: Document):
     return para
 
 
-def _extract_bridge_display_name(source: Document) -> str | None:
-    """Extract the bridge display name from the bridge template's first subheading."""
-    for para in source.paragraphs:
-        text = "".join(r.text for r in para.runs).strip()
-        m = re.match(r"^1\.\s+(.*)$", text)
-        if m:
-            return m.group(1).strip()
-    return None
+_BRIDGE_HEADING = re.compile(r"^(\s*)\d+(?=\.(?!\d))")    # «7.<tab>…», not «7.1 …»
+_LEADING_CHAPTER = re.compile(r"^(\s*)\d+(?=\.\d)")
 
 
-def _replace_bridge_heading_number(source: Document, seq: int, display_name: str) -> None:
-    """Update the bridge heading in source from '1. Name' to '{seq}. Name' (in-place)."""
+def _renumber_leading(para, pattern: re.Pattern, seq: int) -> None:
+    """Put `seq` in place of the number `pattern` finds at the start of
+    `para`, keeping the runs and their formatting (colour, font, bold).
+    When the number is split over runs, the text moves into the first run."""
+    text = "".join(r.text for r in para.runs)
+    first = next((r for r in para.runs if r.text.strip()), None)
+    if first is None:
+        return
+    if pattern.match(first.text):
+        first.text = pattern.sub(lambda m: f"{m.group(1)}{seq}", first.text, count=1)
+        return
+    new = pattern.sub(lambda m: f"{m.group(1)}{seq}", text, count=1)
+    for r in para.runs:
+        r.text = ""
+    first.text = new
+
+
+def _renumber_bridge_chapter(source: Document, seq: int, fallback_name: str) -> None:
+    """Number one bridge's chapter as chapter `seq` of the region report (in place).
+
+    Call it after _strip_through_b_heading: the first Heading 3 «N.<tab>Name»
+    left is then the bridge's own heading. A chapter is written as chapter 1
+    when it is generated on its own (the Smart Bridges GUI makes them one at a
+    time) and as chapter N by generate_region_report; either way the heading
+    becomes «seq.<tab>Name» and every numbered subheading («1.2 …», «1.4.3 …»)
+    gets `seq` as its first number. Only the number changes: the runs keep
+    their own formatting (the heading's explicit black, Arial). Before
+    08/12/2026 the heading lookup ran before the strip and matched «1.
+    Πλαίσιο ερμηνείας…», which the strip then removed: every bridge stayed
+    «1.», and the app's chapters kept «1.x» subheadings as well.
+
+    A heading with no name after its number gets `fallback_name` (the code).
+    No Heading 3 with a number: the chapter is left as it is, with a warning,
+    and no other paragraph is promoted to a heading."""
+    heading_done = False
     for para in source.paragraphs:
-        text = "".join(r.text for r in para.runs).strip()
-        if re.match(r"^1\.\s+", text):
-            para.clear()
-            para.style = "Heading 3"
-            para.add_run(f"{seq}.\t{display_name}")
-            return
+        style = para.style.name if para.style is not None else ""
+        if not style.startswith("Heading"):
+            continue
+        text = "".join(r.text for r in para.runs)
+        if not heading_done:
+            if style == "Heading 3" and _BRIDGE_HEADING.match(text):
+                if text.split(".", 1)[1].strip():
+                    _renumber_leading(para, _BRIDGE_HEADING, seq)
+                else:                                   # «3.» with no name
+                    for r in para.runs[1:]:
+                        r.text = ""
+                    para.runs[0].text = f"{seq}.\t{fallback_name}"
+                heading_done = True
+            continue
+        if _LEADING_CHAPTER.match(text):
+            _renumber_leading(para, _LEADING_CHAPTER, seq)
+    if not heading_done:
+        print(f"  ! {fallback_name}: no numbered bridge heading (Heading 3) found; "
+              f"the chapter keeps its own numbers")
 
 
 def _strip_b_heading_only(source: Document) -> None:
@@ -808,13 +849,14 @@ def assemble_region_report(
     for seq, bridge_path in enumerate(bridge_paths, start=1):
         print(f"  Appending {bridge_path.name}...")
         bridge_doc = Document(str(bridge_path))
-        display_name = _extract_bridge_display_name(bridge_doc)
         code_name = bridge_codes[seq - 1] if bridge_codes else bridge_path.stem
-        # Update the bridge heading number in-place so it stays with the bridge content
-        _replace_bridge_heading_number(bridge_doc, seq, display_name or code_name)
         # Remove the B heading from the bridge doc, with the opening chapters
         # ahead of it; the region doc already has its own of both
-        _strip_through_b_heading(bridge_doc)
+        if not _strip_through_b_heading(bridge_doc):
+            print(f"  ! {bridge_path.name}: «{B_SECTION_HEADING}» not found; "
+                  f"its opening chapters are appended with it")
+        # Then number the bridge's heading and subheadings as chapter `seq`
+        _renumber_bridge_chapter(bridge_doc, seq, code_name)
         # Remove the per-bridge trailing Ellada 2.0 logo; the region report adds its own at the end
         _strip_trailing_logo(bridge_doc)
 

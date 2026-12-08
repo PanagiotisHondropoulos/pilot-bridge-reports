@@ -143,6 +143,22 @@ if API_SERVER == "new":
               "was found (API_KEY_NEW, or API_KEY_NEW in the GUI's credentials.json); "
               "using the old server.", file=sys.stderr)
         API_SERVER = "old"
+# The portal login (raw water-level charts, acceleration events) and the
+# MySQL login (data consumption), for a STANDALONE run: from the GUI's
+# credentials.json, like the New server's key above, when the environment
+# does not have them. The GUI exports its own, and nothing already set is
+# overridden. Before 08/12/2026 a command-line Pilot run had no water-level
+# charts while the same report from the app had them.
+_LOGIN_KEYS = (("RESENSYS_USERNAME", "USERNAME"), ("RESENSYS_PASSWORD", "PASSWORD"),
+               ("SQL_USERNAME", "SQL_USERNAME"), ("SQL_PASSWORD", "SQL_PASSWORD"),
+               ("SQL_HOST", "SQL_HOST"), ("SQL_PORT", "SQL_PORT"))
+if not all(os.getenv(env_name) for env_name, _ in _LOGIN_KEYS):
+    _gui_logins = _gui_credentials()
+    for _env_name, _cred_key in _LOGIN_KEYS:
+        _value = str(_gui_logins.get(_cred_key) or "").strip()
+        if _value and not os.getenv(_env_name):
+            os.environ[_env_name] = _value
+    del _gui_logins
 if API_SERVER != "new":
     API_ROOT = os.getenv("RESENSYS_API_ROOT") or _DEFAULT_API_ROOT
     if API_ROOT != _DEFAULT_API_ROOT:

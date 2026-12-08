@@ -701,8 +701,12 @@ def process_strain_data(
     t_start = f"{pilot_start} 00:00:00" if " " not in pilot_start else pilot_start
     t_end = f"{pilot_end} 23:59:59" if " " not in pilot_end else pilot_end
 
+    # 14:00 in Greece on the last pilot day, whatever the machine's time zone
+    # (a naive .timestamp() used the computer's own zone before 08/12/2026).
+    from zoneinfo import ZoneInfo as _ZoneInfo
+    _athens = _ZoneInfo("Europe/Athens")
     _pilot_end_dt = _dt.strptime(pilot_end.split(" ")[0] if " " in pilot_end else pilot_end, "%Y-%m-%d")
-    _target_14h = _pilot_end_dt.replace(hour=14, minute=0, second=0)
+    _target_14h = _pilot_end_dt.replace(hour=14, minute=0, second=0, tzinfo=_athens)
     _target_14h_ts = _target_14h.timestamp()
 
     strain_rows = []
@@ -863,7 +867,8 @@ def process_strain_data(
                         t_last["dist"] = (t_last["ts_sec"] - _target_14h_ts).abs()
                         t_nearest = t_last.loc[t_last["dist"].idxmin()]
                         t_val = round(float(t_nearest["value"]), 3)
-                    _ts_dt_obj = _dt.utcfromtimestamp(s_nearest["ts_sec"]) if s_nearest["ts_sec"] > 1e10 else _dt.utcfromtimestamp(s_nearest["ts_sec"])
+                    # Greek time, as «κοντά στις 14:00» reads (UTC, unlabelled, before 08/12/2026)
+                    _ts_dt_obj = _dt.fromtimestamp(float(s_nearest["ts_sec"]), _athens)
                     near_14h[name] = {
                         "strain": round(float(s_nearest["value"]), 3),
                         "temperature": t_val,
@@ -920,9 +925,13 @@ def process_accel_data(
     t_start = f"{pilot_start} 00:00:00" if " " not in pilot_start else pilot_start
     t_end = f"{pilot_end} 23:59:59" if " " not in pilot_end else pilot_end
 
-    from datetime import timezone as _tz
+    # 14:00 in Greece on the last pilot day, as for strain (it was 14:00 UTC
+    # before 08/12/2026, three hours later in summer).
+    from datetime import timedelta as _td
+    from zoneinfo import ZoneInfo as _ZoneInfo
+    _athens = _ZoneInfo("Europe/Athens")
     _pilot_end_dt = _dt.strptime(pilot_end.split(" ")[0] if " " in pilot_end else pilot_end, "%Y-%m-%d")
-    _target_14h = _pilot_end_dt.replace(hour=14, minute=0, second=0, tzinfo=_tz.utc)
+    _target_14h = _pilot_end_dt.replace(hour=14, minute=0, second=0, tzinfo=_athens)
 
     rows = []
     near_14h = {}
@@ -991,7 +1000,7 @@ def process_accel_data(
             daily_var = max_val - min_val
 
             rows.append({
-                "Αισθητηρας": name, "Άξονας": axis,
+                "Αισθητήρας": name, "Άξονας": axis,
                 "Μέσος όρος (mg)": round(mean_val, 2),
                 "Ελάχιστη τιμή (mg)": round(min_val, 2),
                 "Μέγιστη τιμή (mg)": round(max_val, 2),
@@ -1023,13 +1032,24 @@ def process_accel_data(
             # 14:00 HPA-Z value extraction
             if axis == "HPA-Z" and name not in near_14h:
                 try:
-                    df_near = df.copy()
-                    df_near["dist"] = abs(df_near["Time"] - _target_14h)
-                    nearest = df_near.loc[df_near["dist"].idxmin()]
-                    near_14h[name] = {
-                        "hpa": round(float(nearest["Value"]), 3),
-                        "timestamp": nearest["Time"].strftime("%Y-%m-%d %H:%M:%S"),
-                    }
+                    # Only the last day, as for strain: without the limit a
+                    # sensor silent at the end got a sample from weeks before
+                    # (ΗΠΕ_016_ΒΩΒ AC-01: 17/03 for a period ending 28/04).
+                    df_near = df[df["Time"] >= _target_14h - _td(days=1)].copy()
+                    if not df_near.empty:
+                        df_near["dist"] = abs(df_near["Time"] - _target_14h)
+                        # A wake-up's burst samples share one timestamp and the
+                        # server returns them in any order: the mean of the tied
+                        # samples, not whichever came first (the app and a
+                        # command-line run differed by up to 0.6 mg before
+                        # 08/12/2026).
+                        tied = df_near[df_near["dist"] == df_near["dist"].min()]
+                        _t = tied["Time"].min()
+                        _t = _t.tz_convert(_athens) if getattr(_t, "tzinfo", None) else _t
+                        near_14h[name] = {
+                            "hpa": round(float(tied["Value"].mean()), 3),
+                            "timestamp": _t.strftime("%Y-%m-%d %H:%M:%S"),
+                        }
                 except Exception as e14:
                     print(f"    ! 14:00 HPA extraction failed for {name}: {e14}")
 
