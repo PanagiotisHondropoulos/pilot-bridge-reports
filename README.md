@@ -180,6 +180,35 @@ python region_report.py --bridges bridges.txt --template template.docx
   Before, the cover was written under the final name first, so a run that stopped half way
   left a cover-only file that the next region run reused as a finished chapter.
 
+## One bridge / one whole region (`run_bridge.py`, `run_region.py`)
+
+From Globiled's copy of this project (Fotis Gkenas, 30/10/2026), merged 08/12/2026.
+The one change from their copy: `run_bridge.py` puts `bridge_common/` on `sys.path` itself
+(it imports `bridge_info` before `main.py` has done so).
+
+```cmd
+python run_bridge.py ΚΜΑ_001_Β01              :: skipped if output\ΚΜΑ\ΚΜΑ_001_Β01.docx exists
+python run_bridge.py ΚΜΑ_001_Β01 --force      :: regenerate anyway
+python run_bridge.py ΚΜΑ_001_Β01 --dry-run    :: print name, pilot window, sensors, paths; no report
+python run_region.py ΚΜΑ                      :: every bridge of the region, then region_ΚΜΑ.docx
+python run_region.py ΚΜΑ --no-regional        :: per-bridge reports only
+python run_region.py ΚΜΑ --force              :: regenerate every bridge
+python run_region.py ΚΜΑ --dry-run            :: the plan for every bridge; no reports
+```
+
+- `run_bridge.py` writes `output/<REGION>/<code_name>.docx` with `main.generate_bridge_docx`,
+  retries once on failure and saves `batches/issue_log_<code_name>_<time>.xlsx`. Exit code 0/1.
+- `run_region.py` reads `regions/region_<REGION>.txt` (written from `bridges.txt` by the region
+  prefix when missing, as `split_by_region.py` does), runs each bridge as above (failures retried
+  once at the end), then assembles `output/<REGION>/region_<REGION>.docx` with
+  `region_report.py --bridges … --skip-bridge-gen`. Log `batches/run_region_<REGION>.log`, issues
+  `batches/issue_log_<REGION>_<time>.xlsx`. Exit code 0 (all done), 1 (a bridge or the region
+  report failed), 2 (no bridges for the region). Sets `MAX_API_WORKERS=1` (one API request at a
+  time, `api_rate_limiter.py`) unless it is already set.
+- `EXTRA_SAVE_DIR` (environment variable, optional): one more copy of every report in
+  `<EXTRA_SAVE_DIR>/<REGION>/`.
+- `--dry-run` fetches only the bridge metadata, but still writes the issue log when that fails.
+
 ## Project Structure
 
 | Path | Purpose |
@@ -198,6 +227,7 @@ python region_report.py --bridges bridges.txt --template template.docx
 | `*_checker.py` | Battery / charge / HPA / signal / strain / WLS checkers |
 | `data_consumption.py`, `device_type_counter.py` | MySQL consumption / device counting |
 | `run_3batches.py`, `run_all_batches.py`, `run_batch.py`, `run_all_regions.py`, `split_bridges.py`, `split_by_region.py` | Batch / region orchestration (inputs: `bridges.txt`) |
+| `run_bridge.py`, `run_region.py` | One bridge / one whole region, with one retry and an issue log (section above) |
 | `bridges_api_new.php` | Server-side bridge API (credentials via environment) |
 | `template.docx`, `region_template.docx` | Report templates (tracked) |
 | `logos/`, `ellada2/` | Logos and Greece 2.0 branding used in reports |
