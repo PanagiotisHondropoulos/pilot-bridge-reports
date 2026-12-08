@@ -54,6 +54,10 @@ def run_region(region: str) -> int:
     )
     if result.returncode != 0:
         print(f"  ! {region} FAILED (exit code {result.returncode})")
+    elif out_path.with_name(f"{out_path.stem}_issues.xlsx").exists():
+        # Assembled without the bridges that have no chapter (region_report.py).
+        print(f"  [OK, INCOMPLETE] {region} -> {out_path}; bridges left out: "
+              f"see {out_path.stem}_issues.xlsx")
     else:
         print(f"  [OK] {region} -> {out_path}")
     return result.returncode

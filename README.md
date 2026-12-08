@@ -99,11 +99,11 @@ Options:
 If `--report` is omitted, only individual per-bridge `.docx` files are generated.
 
 The bridges are generated one at a time, by the same rules as `region_report.py` (08/12/2026):
-a bridge the server could not serve is generated again after the others, the combined report
-is not assembled while a bridge has no report (`[NOT ASSEMBLED]` in the log), and the command
-then exits with code 2. Before, four bridges ran in parallel on one shared download-failure
-count, so one bridge's failure withheld the others, and a missing bridge was left out of the
-combined report without a word.
+a bridge the server could not serve is generated again after the others, and a bridge still
+without a report is left out of the combined report and named in the log (`[INCOMPLETE]`).
+The command exits with code 2 only when no bridge has a report. Before, four bridges ran in
+parallel on one shared download-failure count, so one bridge's failure withheld the others,
+and a missing bridge was left out without a word.
 
 
 ---
@@ -163,17 +163,18 @@ python region_report.py --bridges bridges.txt --template template.docx
 
 - One `<code_name>.docx` per bridge in the output directory (same full pipeline as `main.py`).
 - One combined `region_<code>.docx` with the region template cover + TOC + all bridge sections.
-- **No region report with a bridge missing** (08/12/2026). A bridge the server could not serve
-  is generated again after the others (`report_batch.run_with_deferral`). If a bridge still
-  has no chapter, the region report is not assembled: the bridges and the reason are listed in
-  the log and in `region_<code>_issues.xlsx` beside it (`issue_log.py`, from Globiled's copy of
-  this project). Run the same command again: the chapters already made are reused (unless
-  `--force`), only the missing ones are generated. Before, such a bridge was left out of the
-  region report without a word. The app's Pilot region report follows the same rule.
-  `region_report.py` then exits with code 2, so `run_all_regions.py` and the other batch
-  scripts report the region as failed, and a previous `region_<code>.docx` is renamed
-  `region_<code>_ΠΡΟΗΓΟΥΜΕΝΗ.docx` so that it is not taken for this run's report. When the
-  region is later assembled, the old `_issues.xlsx` is removed.
+- **A missing bridge is named, and does not hold back the region** (08/12/2026). A bridge the
+  server could not serve is generated again after the others (`report_batch.run_with_deferral`).
+  A bridge still without a chapter is left out and the region report is assembled with the
+  others: the log says `[INCOMPLETE] … left out: <bridges>` and the bridges and the reason are
+  listed in `region_<code>_issues.xlsx` beside the report (`issue_log.py`, from Globiled's copy
+  of this project); `run_all_regions.py` prints `[OK, INCOMPLETE]`. Run the same command again
+  later to add them: the chapters already made are reused (unless `--force`), only the missing
+  ones are generated, and the old `_issues.xlsx` is removed once nothing is missing. Before, such
+  a bridge was left out without a word. Only a region where no bridge has a chapter is not
+  assembled: `region_report.py` then exits with code 2 and a previous `region_<code>.docx` is
+  renamed `region_<code>_ΠΡΟΗΓΟΥΜΕΝΗ.docx`, so that it is not taken for this run's report.
+  The app's Pilot region report follows the same rule.
 - **A chapter file exists only when finished.** `generate_bridge_docx` renders the cover to
   `.<code>.cover.docx` and writes `<code>.docx` only at the end (`save_docx_atomically`).
   Before, the cover was written under the final name first, so a run that stopped half way

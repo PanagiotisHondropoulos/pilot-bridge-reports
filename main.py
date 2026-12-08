@@ -3173,14 +3173,14 @@ def generate_report(
     from bridge_template, and insert them into main_report under the section
     'Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα'.
 
-    Returns True when every bridge has a report (and the combined report,
-    if asked for, was saved), False otherwise; main() exits 2 on False.
+    Returns False only when no bridge has a report (main() then exits 2).
     The rules are region_report's: one bridge at a time, a bridge the
     server gave up on is retried after the others (run_with_deferral), and
-    the combined report is not assembled with a bridge missing. The four
-    bridges that used to run in parallel shared the process-wide
-    download-failure counter, so one bridge's failure withheld the others;
-    a bridge without a report was left out of the combined one silently.
+    a bridge still without a report is left out of the combined report and
+    named in the log ([INCOMPLETE]) -- it does not hold back the others
+    (the user's rule, 08/12/2026). The four bridges that used to run in
+    parallel shared the process-wide download-failure counter, so one
+    bridge's failure withheld the others; a missing bridge was not named.
 
     Args:
         bridges_txt: path to .txt file with one code_name per line
@@ -3238,12 +3238,15 @@ def generate_report(
 
     print(f"\nPer-bridge files: {[str(p) for p in bridge_paths]}")
 
-    if main_report is None or out_path is None:
-        return not missing
     if missing:
-        print(f"\n[NOT ASSEMBLED] {out_path.name}: no report for {', '.join(missing)}. "
-              f"Run it again later; the other bridges' files are saved.")
+        print(f"\n[INCOMPLETE] no report for {', '.join(missing)}"
+              + (f"; left out of {out_path.name}." if main_report is not None and out_path is not None
+                 else ".")
+              + " Run it again later for those.")
+    if not bridge_paths:
         return False
+    if main_report is None or out_path is None:
+        return True
 
     # Step 2: open main report, apply global tags, append all bridge sections
     main_doc = Document(str(main_report))

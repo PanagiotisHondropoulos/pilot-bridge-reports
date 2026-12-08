@@ -535,9 +535,11 @@ def generate_region_report(
     skip_bridge_gen: bool = False,
     force: bool = False,
 ) -> bool:
-    """True when the region report was assembled, False when it was not
-    (no bridges, or a bridge without a chapter); main() turns False into
-    exit code 2, which the batch scripts report as a failure.
+    """True when the region report was assembled -- also when some bridges
+    had no chapter and were left out (named in the log and in
+    <report>_issues.xlsx) -- and False when there was nothing to assemble;
+    main() turns False into exit code 2, which the batch scripts report as
+    a failure.
 
     1. Get list of code_names (API or txt).
     2. Fetch region metadata.
@@ -679,8 +681,11 @@ def generate_region_report(
     print(f"\n  Per-bridge files: {bridge_paths}")
     issues_file = out_path.with_name(f"{out_path.stem}_issues.xlsx")
     if missing:
-        print(f"\n  [NOT ASSEMBLED] {out_path.name}: {len(missing)} of {len(code_names)} bridge(s) "
-              f"have no chapter: {', '.join(missing)}.")
+        # Assembled all the same, with the bridges that have a chapter (the
+        # user's rule, 08/12/2026): a missing bridge must not hold back the
+        # region. It is named here and in the issues list beside the report.
+        print(f"\n  [INCOMPLETE] {out_path.name}: {len(missing)} of {len(code_names)} bridge(s) "
+              f"have no chapter and are left out: {', '.join(missing)}.")
         try:
             issues_path = issue_log.save_issues(issues_file)
         except OSError as exc:  # e.g. the previous list still open in Excel
@@ -688,6 +693,16 @@ def generate_region_report(
             print(f"  ! The list of issues could not be saved to {issues_file.name}: {exc}")
         if issues_path:
             print(f"  The list is in {issues_path}.")
+        print("  To add them, run the same command again later: the chapters already made are "
+              "reused (unless --force) and only the missing ones are generated.")
+    elif issues_file.exists():
+        try:
+            issues_file.unlink()  # an earlier run's list; nothing is missing now
+        except OSError:
+            pass
+
+    if not bridge_paths:
+        print(f"\n  [NOT ASSEMBLED] {out_path.name}: no bridge has a chapter.")
         # A previous run's report at the expected path would read as this
         # run's result: move it aside (kept, not deleted).
         if out_path.exists():
@@ -697,19 +712,13 @@ def generate_region_report(
                 print(f"  The previous {out_path.name} was renamed {stale.name}.")
             except OSError as exc:
                 print(f"  ! The previous {out_path.name} is still in place ({exc}); it is NOT this run's.")
-        print("  Run the same command again: the chapters already made are reused "
-              "(unless --force) and only the missing ones are generated.")
         return False
 
     assemble_region_report(bridge_paths, out_path, region_template=region_template,
                            region_display=region_display, date_range=date_range,
                            logo_path=logo_path)
-    print(f"\nRegion report saved: {out_path}")
-    if issues_file.exists():
-        try:
-            issues_file.unlink()  # an earlier run's list; nothing is missing now
-        except OSError:
-            pass
+    print(f"\nRegion report saved: {out_path}"
+          + (f" (without {', '.join(missing)})" if missing else ""))
     # The shared folder on the Windows machine these are issued from. Elsewhere
     # "C:/..." is a relative path, and the copy made a "C:" folder in the project.
     if REGIONAL_REPORTS_DIR.is_absolute():
