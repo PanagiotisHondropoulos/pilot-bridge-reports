@@ -98,6 +98,13 @@ Options:
 
 If `--report` is omitted, only individual per-bridge `.docx` files are generated.
 
+The bridges are generated one at a time, by the same rules as `region_report.py` (08/12/2026):
+a bridge the server could not serve is generated again after the others, the combined report
+is not assembled while a bridge has no report (`[NOT ASSEMBLED]` in the log), and the command
+then exits with code 2. Before, four bridges ran in parallel on one shared download-failure
+count, so one bridge's failure withheld the others, and a missing bridge was left out of the
+combined report without a word.
+
 
 ---
 

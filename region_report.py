@@ -817,9 +817,10 @@ def assemble_region_report(
     # Save the merged document
     _enforce_report_formatting(composer.doc)
     add_ellada2_logo(composer.doc)
-    print(f"Version: {report_stamp.stamp(composer.doc, 'Pilot')}")
+    version = report_stamp.stamp(composer.doc, 'Pilot')
     out_path.parent.mkdir(parents=True, exist_ok=True)
     composer.save(str(out_path))
+    print(f"Version: {version}")
     return out_path
 
 

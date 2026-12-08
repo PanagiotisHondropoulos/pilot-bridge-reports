@@ -53,7 +53,7 @@ from bridge_info import (
 )
 
 from sensor_data import process_all_sensor_data
-from report_batch import run_with_deferral, download_failures, save_docx_atomically
+from report_batch import run_with_deferral, download_failures, gave_up_count, save_docx_atomically
 import report_stamp                    # which code produced the report (docx properties)
 from battery_checker import check_battery
 from signal_checker import check_signal
@@ -1139,12 +1139,13 @@ def generate_bridge_docx(
         return None
 
     add_ellada2_logo(doc)
-    print(f"     Version: {report_stamp.stamp(doc, 'Pilot')}")
+    version = report_stamp.stamp(doc, "Pilot")
     try:
         save_docx_atomically(doc, out_path)
     except Exception as exc:  # noqa: BLE001 - a failed save is not a report
         print(f"     ! save failed ({type(exc).__name__}): {exc}")
         return None
+    print(f"     Version: {version}")  # after the save: a print can never cost the report
     try:
         _copy_to_pilot_reports_dir(out_path, region_code)
     except Exception as e:
@@ -3167,10 +3168,19 @@ def generate_report(
     region_name: str = "",
     start_date: str = "",
     end_date: str = "",
-) -> None:
+) -> bool:
     """Read code_names from bridges_txt, fetch API data, render per-bridge sections
     from bridge_template, and insert them into main_report under the section
     'Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα'.
+
+    Returns True when every bridge has a report (and the combined report,
+    if asked for, was saved), False otherwise; main() exits 2 on False.
+    The rules are region_report's: one bridge at a time, a bridge the
+    server gave up on is retried after the others (run_with_deferral), and
+    the combined report is not assembled with a bridge missing. The four
+    bridges that used to run in parallel shared the process-wide
+    download-failure counter, so one bridge's failure withheld the others;
+    a bridge without a report was left out of the combined one silently.
 
     Args:
         bridges_txt: path to .txt file with one code_name per line
@@ -3184,7 +3194,7 @@ def generate_report(
     code_names = read_bridges_txt(bridges_txt)
     if not code_names:
         print("No code_names found in bridges.txt.")
-        return
+        return False
     print(f"Found {len(code_names)} bridges: {code_names}")
 
     # Global tags that apply everywhere
@@ -3197,38 +3207,43 @@ def generate_report(
     out_dir = out_path.parent if out_path else bridges_txt.parent / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Step 1: render and save one .docx per bridge using generate_bridge_docx
-    # Process bridges in parallel using ThreadPoolExecutor
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    bridge_paths: list[Path] = []
-    results: dict = {}
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futures = {}
-        for idx, code_name in enumerate(code_names, start=1):
-            f = ex.submit(
-                generate_bridge_docx,
-                code_name=code_name,
-                template=bridge_template,
-                out_dir=out_dir,
-                extra_tags=global_tags,
-                bridge_number=idx,
-            )
-            futures[f] = idx
-        for f in as_completed(futures):
-            idx = futures[f]
-            try:
-                bp = f.result()
-                if bp:
-                    results[idx] = bp
-            except Exception as exc:
-                print(f"  ! Bridge [{idx}] failed: {exc}")
-    # Preserve original order
-    bridge_paths = [results[i] for i in sorted(results) if i in results]
+    # Step 1: render and save one .docx per bridge using generate_bridge_docx,
+    # one at a time (see the docstring).
+    results: dict[int, Path] = {}
+
+    def _one_bridge(job):
+        idx, code_name = job
+        before = gave_up_count()
+        bp = generate_bridge_docx(
+            code_name=code_name,
+            template=bridge_template,
+            out_dir=out_dir,
+            extra_tags=global_tags,
+            bridge_number=idx,
+        )
+        if bp:
+            results[idx] = Path(bp)
+        elif gave_up_count() == before:
+            raise RuntimeError("no document: data missing or a stage failed (see the log above)")
+
+    _done, unavailable, errors = run_with_deferral(
+        list(enumerate(code_names, start=1)), _one_bridge,
+        describe=lambda job: job[1], log=lambda m: print(f"  {m}"))
+    for (idx, code_name), exc in errors:
+        print(f"  ! Bridge [{idx}] {code_name} failed: {exc}")
+    for idx, code_name in unavailable:
+        print(f"  ! Bridge [{idx}] {code_name}: server unavailable on the last retry")
+    bridge_paths = [results[i] for i in sorted(results)]
+    missing = [c for i, c in enumerate(code_names, start=1) if i not in results]
 
     print(f"\nPer-bridge files: {[str(p) for p in bridge_paths]}")
 
     if main_report is None or out_path is None:
-        return
+        return not missing
+    if missing:
+        print(f"\n[NOT ASSEMBLED] {out_path.name}: no report for {', '.join(missing)}. "
+              f"Run it again later; the other bridges' files are saved.")
+        return False
 
     # Step 2: open main report, apply global tags, append all bridge sections
     main_doc = Document(str(main_report))
@@ -3243,12 +3258,13 @@ def generate_report(
 
     add_ellada2_logo(main_doc)
     report_stamp.stamp(main_doc, "Pilot")
-    main_doc.save(str(out_path))
+    save_docx_atomically(main_doc, out_path)
     try:
         _copy_to_pilot_reports_dir(out_path)
     except Exception as e:
         print(f"     ! Failed to copy combined report to pilot reports dir: {e}")
     print(f"Report saved:     {out_path}")
+    return True
 
 
 def main() -> None:
@@ -3262,7 +3278,7 @@ def main() -> None:
     ap.add_argument("--end-date", default="", help="End date ({END_DATE}).")
     args = ap.parse_args()
 
-    generate_report(
+    complete = generate_report(
         bridges_txt=args.bridges,
         bridge_template=args.template,
         main_report=args.report,
@@ -3271,6 +3287,8 @@ def main() -> None:
         start_date=args.start_date,
         end_date=args.end_date,
     )
+    if not complete:
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
