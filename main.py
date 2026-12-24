@@ -118,6 +118,53 @@ def _strip_trailing_logo(source) -> None:
         return
 
 
+def _strip_trailing_page_breaks(source) -> int:
+    """Remove the page-break-only paragraphs a document ends with.
+
+    Every section of a bridge chapter ends with a page break, the last one
+    included. Whoever appends the chapter to a region or combined report adds
+    the break before the next chapter itself, so the chapter's own closing
+    break made two in a row: one blank page after every bridge. Paragraphs
+    with text, a picture or anything but a page break are left alone, and so
+    is the empty paragraph that keeps a closing table rendered.
+    Returns the number of paragraphs removed.
+    """
+    body = source.element.body
+    removed = 0
+    for child in list(reversed(body)):
+        tag = child.tag.split("}")[-1]
+        if tag == "sectPr":
+            continue
+        if tag != "p":
+            break
+        breaks = [b for b in child.iter(qn("w:br")) if b.get(qn("w:type")) == "page"]
+        texts = "".join(t.text or "" for t in child.iter(qn("w:t"))).strip()
+        has_object = any(True for _ in child.iter(qn("w:drawing"))) or \
+            any(True for _ in child.iter(qn("w:pict")))
+        if not breaks or texts or has_object:
+            break
+        body.remove(child)
+        removed += 1
+    return removed
+
+
+def _add_pilot_period_paragraph(doc, pilot_start: str, pilot_finish: str) -> None:
+    """State the period of the Pilot Operation on its own, ahead of the
+    measurements. It used to appear only inside the data-consumption sentence
+    of section x.4.1, where a reader looking for the period did not find it."""
+    if not (pilot_start and pilot_finish):
+        return
+    p = doc.add_paragraph(
+        f"Η περίοδος της Πιλοτικής Λειτουργίας της γέφυρας, στην οποία αναφέρονται οι "
+        f"μετρήσεις που ακολουθούν, είναι από {_format_date_el(pilot_start)} έως "
+        f"{_format_date_el(pilot_finish)} (UTC)."
+    )
+    p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    for run in p.runs:
+        run.font.size = Pt(11)
+        run.font.name = "Arial"
+
+
 def _format_date_el(date_str: str) -> str:
     """Convert YYYY-MM-DD[ HH:MM:SS] to DD/MM/YYYY[ HH:MM:SS]."""
     if not date_str:
@@ -1127,6 +1174,11 @@ def generate_bridge_docx(
     else:
         checker_results = _run_all_checkers(all_sensors, skip=_skip)
 
+    try:
+        _add_pilot_period_paragraph(doc, pilot_start, pilot_finish)
+    except Exception as exc:
+        print(f"     ! pilot period sentence failed: {exc}")
+
     for fn, kwargs in [
         (add_deformation_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, stats_csv=stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number, fetch_failed=strain_fetch_failed)),
         (add_temperature_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, counter=counter, stats_csv=stats_csv, temp_stats_csv=temp_stats_csv, bridge_number=bridge_number, fetch_failed=strain_fetch_failed)),
@@ -1296,7 +1348,7 @@ def add_deformation_section_to_docx(
 
     # 1.1 heading
     p_heading = doc.add_paragraph()
-    p_heading.style = "Heading 5"
+    p_heading.style = "Heading 4"  # second level, as x.2 and x.3 (it was Heading 5)
     run = p_heading.add_run(f"{bridge_number}.1 Πρωτογενή δεδομένα (Raw Data)")
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
@@ -1650,7 +1702,7 @@ def add_acceleration_section_to_docx(
     ins(p)
 
     p = doc.add_paragraph(
-        "Οι μη επεξεργασμένες καταγραφές της επιτάχυνσης δίνονται παρακάτω για κάθε συσκευή για τους τρεις άξονες. Οι επιταχυνσιογράφοι βρίσκονται σε κατάσταση αναμονής (idle mode) και ενεργοποιούνται κάθε 5 ώρες, εκτός αν υπάρξει υπέρβαση του προκαθορισμένου επιπέδου ενεργοποίησης (trigger level)."
+        "Οι μη επεξεργασμένες καταγραφές της επιτάχυνσης δίνονται παρακάτω για κάθε συσκευή για τους τρεις άξονες. Οι επιταχυνσιογράφοι βρίσκονται σε κατάσταση αναμονής (idle mode) και ενεργοποιούνται κάθε 6 ώρες, εκτός αν υπάρξει υπέρβαση του προκαθορισμένου επιπέδου ενεργοποίησης (trigger level)."
     )
     p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     ins(p)
@@ -2031,7 +2083,7 @@ def add_data_devices_section_to_docx(
     bridge_display = bridge_name if bridge_name else ""
 
     p = doc.add_paragraph()
-    p.style = "Heading 5"
+    p.style = "Heading 4"  # second level, as x.2 and x.3 (it was Heading 5)
     run = p.add_run(f"{bridge_number}.4 Κατανάλωση όγκου δεδομένων και κατάσταση συσκευών")
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
@@ -3327,6 +3379,7 @@ def generate_report(
         bridge_doc = Document(str(bridge_path))
         add_page_break(main_doc)
         _strip_trailing_logo(bridge_doc)
+        _strip_trailing_page_breaks(bridge_doc)
         append_docx_to(main_doc, bridge_doc)
 
     add_ellada2_logo(main_doc)

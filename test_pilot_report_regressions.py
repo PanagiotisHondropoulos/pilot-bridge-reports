@@ -133,11 +133,16 @@ class PilotReportTests(unittest.TestCase):
             self.assertIn("ΠΕΡΙΦΕΡΕΙΑ ΙΟΝΙΩΝ ΝΗΣΩΝ", xml_text)
             self.assertRegex(xml_text, r"Πίνακας 1\s*: Γενικά στοιχεία τεχνικού")
             self.assertNotIn("Ξ•Ξ", xml_text)
-            self.assertEqual(xml_text.count("Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα"), 1)
+            self.assertEqual(sum(
+                p.style.name.startswith("Heading")
+                and "Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα" in p.text
+                for p in doc.paragraphs
+            ), 1)
             self.assertEqual(
                 [node.text.strip() for node in doc.element.iter(qn("w:instrText")) if "TOC" in node.text],
-                [r'TOC \o "2-5" \h \z'],
+                [r'TOC \o "1-3" \h \z \u'],
             )
+            self.assertNotIn("{CONTENTS}", xml_text)
             self.assertTrue(any(p.text.startswith("2.\tΓέφυρα") for p in doc.paragraphs))
             self.assertEqual(xml_text.count("Σχήμα 1: Αισθητήρας SG-01."), 1)
             self.assertEqual(xml_text.count("Δεν υπάρχουν διαθέσιμες γραμμές επιρροής"), 1)

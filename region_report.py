@@ -35,7 +35,7 @@ from typing import Dict, Optional
 import requests
 from docx import Document
 from docx.shared import Pt, Cm, RGBColor
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
 from docx.oxml import OxmlElement
 from docx.oxml.shared import qn
 from docxcompose.composer import Composer
@@ -58,6 +58,7 @@ from main import (
     _replace_in_paragraph,
     _set_doc_font,
     _strip_trailing_logo,
+    _strip_trailing_page_breaks,
     add_page_break,
     add_ellada2_logo,
     generate_bridge_docx,
@@ -179,35 +180,6 @@ def _collect_date_range(code_names: list[str]) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Table of contents insertion
-# ---------------------------------------------------------------------------
-def _insert_toc(doc: Document) -> None:
-    """Replace the contents placeholder with an updateable Word TOC."""
-    for para in doc.paragraphs:
-        if "{CONTENTS}" not in para.text:
-            continue
-        para.clear()
-        para.style = doc.styles["Normal"]
-        start = OxmlElement("w:fldChar")
-        start.set(qn("w:fldCharType"), "begin")
-        start.set(qn("w:dirty"), "true")
-        para.add_run()._r.append(start)
-        instruction = OxmlElement("w:instrText")
-        instruction.set(qn("xml:space"), "preserve")
-        instruction.text = r' TOC \o "2-5" \h \z '
-        para.add_run()._r.append(instruction)
-        separator = OxmlElement("w:fldChar")
-        separator.set(qn("w:fldCharType"), "separate")
-        para.add_run()._r.append(separator)
-        para.add_run("Περιεχόμενα — ενημερώστε το πεδίο στο Word (F9).")
-        end = OxmlElement("w:fldChar")
-        end.set(qn("w:fldCharType"), "end")
-        para.add_run()._r.append(end)
-        return
-    print("  ! {CONTENTS} placeholder not found — skipping TOC")
-
-
-# ---------------------------------------------------------------------------
 # Logo replacement in region template
 # ---------------------------------------------------------------------------
 def _replace_logos_in_doc(doc: Document, logo_path: Path) -> None:
@@ -285,6 +257,318 @@ def _add_b_heading(doc: Document):
         run.font.size = Pt(14)
     para.alignment = WD_ALIGN_PARAGRAPH.LEFT
     return para
+
+
+# --- Closing chapter: problems found and proposals -------------------------
+# The deliverable asks every pilot report to end with the problems found
+# during the Pilot Operation and proposals for them (reviewer's remark,
+# 12/2026). Nothing is judged anew here: the table repeats, per bridge, what
+# that bridge's own chapter already states (a sensor without a reading at the
+# end of the period, a status judged bad), read from the chapter as it is
+# appended. Each kind of finding brings its own proposal.
+C_SECTION_HEADING = "Γ. Προβλήματα που εντοπίστηκαν και προτάσεις αντιμετώπισης"
+
+#: kind -> (text in the table, proposal). The order is the order printed.
+#: Kept to the fewest (user, 23/12/2026): only what concerns the monitored
+#: system during the Pilot Operation. NOT findings, and never to be listed:
+#: no influence lines; a missing battery reading (the battery table is read on
+#: the day the report is made); and whatever was merely unavailable to the
+#: program when the report was written (data consumption, a status the server
+#: did not give, water-level charts, a failed download).
+_FINDING_KINDS = {
+    "no_sensors": (
+        "Η γέφυρα δεν διαθέτει καταχωρισμένους αισθητήρες",
+        "Έλεγχος και συμπλήρωση της καταχώρισης των αισθητήρων της γέφυρας στο σύστημα."),
+    "no_reading": (
+        "Χωρίς μέτρηση στο τέλος της περιόδου",
+        "Επιτόπιος έλεγχος των αισθητήρων που δεν έδωσαν μέτρηση στο τέλος της περιόδου "
+        "(στερέωση, τροφοδοσία, επικοινωνία με την πύλη) και αντικατάστασή τους όπου απαιτείται."),
+    "bad_status": (
+        "Κατάσταση εκτός των αποδεκτών ορίων",
+        "Διερεύνηση των αισθητήρων των οποίων η κατάσταση αξιολογήθηκε εκτός των αποδεκτών ορίων."),
+}
+_FINDINGS_CLOSING_PROPOSAL = (
+    "Παρακολούθηση των παραπάνω σημείων στις επόμενες περιοδικές αναφορές του συστήματος.")
+
+#: Text of a table row's last cell (the comment) -> kind.
+_ROW_COMMENT_KINDS = (
+    ("Δεν υπάρχει μέτρηση την τελευταία ημέρα", "no_reading"),
+    ("Δεν υπάρχει τιμή κοντά στις 14:00", "no_reading"),
+    ("Δεν υπάρχουν πρόσφατες μετρήσεις", "no_reading"),
+)
+#: Start of a paragraph -> kind.
+_PARAGRAPH_KINDS = (
+    ("Η γέφυρα δεν διαθέτει αισθητήρες", "no_sensors"),
+)
+_BAD_VERDICTS = ("Κακή", "ΚΑΚΗ", "Αδύναμη", "ΑΔΥΝΑΜΗ", "ΑΔΎΝΑΜΗ")
+_SENSOR_PREFIX = re.compile(r"^[^\W\d_]{2,4}-\w{2,6}-(?=[A-Z]{2,4}-?\s?\d)")
+
+
+def _chapter_findings(bridge_doc: Document) -> dict:
+    """What a bridge chapter itself reports as missing or wrong:
+    {kind: [sensor, ...]} in the order of _FINDING_KINDS (an empty list for a
+    finding of the whole bridge). Read from the chapter's status tables (the
+    comment and the verdict of each sensor row) and its stock sentences."""
+    found: dict = {}
+
+    def note(kind: str, sensor: str = "") -> None:
+        names = found.setdefault(kind, [])
+        if sensor and sensor not in names:
+            names.append(sensor)
+
+    for para in bridge_doc.paragraphs:
+        text = para.text.strip()
+        if not text:
+            continue
+        for start, kind in _PARAGRAPH_KINDS:
+            if text.startswith(start):
+                note(kind)
+    for table in bridge_doc.tables:
+        for row in table.rows:
+            try:
+                cells = [c.text.strip() for c in row.cells]
+            except Exception:
+                continue
+            if len(cells) < 3:
+                continue
+            sensor = _SENSOR_PREFIX.sub("", cells[0])
+            for start, kind in _ROW_COMMENT_KINDS:
+                if cells[-1].startswith(start):
+                    note(kind, sensor)
+                    break
+            if any(c in _BAD_VERDICTS for c in cells[1:]):
+                note("bad_status", sensor)
+    return {k: found[k] for k in _FINDING_KINDS if k in found}
+
+
+def _findings_text(found: dict, most: int = 12) -> str:
+    parts = []
+    for kind, sensors in found.items():
+        label = _FINDING_KINDS[kind][0]
+        if sensors:
+            shown = ", ".join(sensors[:most]) + (" κ.ά." if len(sensors) > most else "")
+            label += f" ({len(sensors)}): {shown}"
+        parts.append(label)
+    if not parts:
+        return "Δεν διαπιστώθηκαν προβλήματα."
+    return ". ".join(part.rstrip(".") for part in parts) + "."
+
+
+def _add_findings_chapter(doc: Document, per_bridge: list) -> None:
+    """Append chapter Γ: one table row per bridge with the findings of its
+    chapter, then the proposals for the kinds of finding that occurred.
+    per_bridge: [(bridge title, {kind: [sensor, ...]}), ...] in report order."""
+    add_page_break(doc)
+    try:
+        heading = doc.add_paragraph(C_SECTION_HEADING, style="Heading 2")
+        for run in heading.runs:
+            run.bold = True
+    except KeyError:
+        heading = doc.add_paragraph()
+        run = heading.add_run(C_SECTION_HEADING)
+        run.bold = True
+        run.font.size = Pt(14)
+    heading.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+    def body(text: str, style: Optional[str] = None):
+        para = doc.add_paragraph(text)
+        if style:
+            try:
+                para.style = style
+            except KeyError:
+                para.text = "• " + text
+        para.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        for run in para.runs:
+            run.font.size = Pt(11)
+            run.font.name = "Arial"
+        return para
+
+    one = len(per_bridge) == 1
+    body("Στον πίνακα που ακολουθεί συνοψίζονται"
+         + ("" if one else ", ανά γέφυρα,")
+         + " τα προβλήματα που διαπιστώθηκαν κατά την περίοδο της Πιλοτικής Λειτουργίας, "
+           "όπως προκύπτουν από τα στοιχεία "
+         + ("του προηγούμενου κεφαλαίου." if one else "των επιμέρους κεφαλαίων της παρούσας έκθεσης."))
+
+    table = doc.add_table(rows=1, cols=3)
+    try:
+        table.style = "Table Grid"
+    except KeyError:
+        pass
+    borders = OxmlElement("w:tblBorders")
+    for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
+        el = OxmlElement(f"w:{edge}")
+        el.set(qn("w:val"), "single")
+        el.set(qn("w:sz"), "4")
+        el.set(qn("w:space"), "0")
+        el.set(qn("w:color"), "000000")
+        borders.append(el)
+    table._tbl.tblPr.append(borders)
+    for cell, text in zip(table.rows[0].cells, ("Α/Α", "Γέφυρα", "Διαπιστώσεις")):
+        cell.text = text
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear")
+        shd.set(qn("w:fill"), "B4C6E7")
+        cell._element.get_or_add_tcPr().append(shd)
+        for para in cell.paragraphs:
+            para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            for run in para.runs:
+                run.font.bold = True
+                run.font.size = Pt(10)
+    for number, (title, found) in enumerate(per_bridge, start=1):
+        cells = table.add_row().cells
+        for cell, text in zip(cells, (str(number), title, _findings_text(found))):
+            cell.text = text
+            for para in cell.paragraphs:
+                for run in para.runs:
+                    run.font.size = Pt(10)
+        cells[0].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    for row in table.rows:
+        for cell, width in zip(row.cells, (Cm(1.2), Cm(5.0), Cm(10.3))):
+            cell.width = width
+    doc.add_paragraph()
+
+    kinds = [k for k in _FINDING_KINDS if any(k in found for _t, found in per_bridge)]
+    proposals = []
+    for kind in kinds:
+        proposal = _FINDING_KINDS[kind][1]
+        if proposal and proposal not in proposals:
+            proposals.append(proposal)
+    if not proposals:
+        return
+    body("Για την αντιμετώπιση των παραπάνω προτείνονται τα εξής:")
+    for proposal in proposals + [_FINDINGS_CLOSING_PROPOSAL]:
+        body(proposal, style="List Bullet")
+
+
+_SECOND_LEVEL = re.compile(r"^\s*\d+\.\d+\s")     # «3.4 …», not «3.4.1 …»
+
+
+def _level_subheadings(bridge_doc: Document) -> int:
+    """Give every «N.M» heading of a chapter the style Heading 4. Chapters made
+    before 23/12/2026 carry N.1 and N.4 as Heading 5 beside N.2 and N.3 as
+    Heading 4, so a contents list or the navigation pane showed half of them
+    one level down. Returns the number of headings changed."""
+    changed = 0
+    for para in bridge_doc.paragraphs:
+        if para.style is None or (para.style.name or "") != "Heading 5":
+            continue
+        if _SECOND_LEVEL.match(para.text):
+            try:
+                para.style = "Heading 4"
+                changed += 1
+            except KeyError:
+                break
+    return changed
+
+
+def _field_run(paragraph, kind: str, dirty: bool = False):
+    run = paragraph.add_run()
+    char = OxmlElement("w:fldChar")
+    char.set(qn("w:fldCharType"), kind)
+    if dirty:
+        char.set(qn("w:dirty"), "true")
+    run._r.append(char)
+    return run
+
+
+def _instr_run(paragraph, instruction: str):
+    run = paragraph.add_run()
+    instr = OxmlElement("w:instrText")
+    instr.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    instr.text = instruction
+    run._r.append(instr)
+    return run
+
+
+def _add_page_numbers(doc: Document) -> None:
+    """Page number, centred, in the footer of the body (the last section; the
+    cover is a section of its own and stays without)."""
+    if len(doc.sections) < 2:
+        return
+    footer = doc.sections[-1].footer
+    if "PAGE" in footer._element.xml:
+        return
+    footer.is_linked_to_previous = False
+    para = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
+    para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _field_run(para, "begin")
+    _instr_run(para, " PAGE ")
+    _field_run(para, "separate")
+    para.add_run("1")
+    _field_run(para, "end")
+    for run in para.runs:
+        run.font.size = Pt(9)
+        run.font.name = "Arial"
+
+
+CONTENTS_TITLE = "Περιεχόμενα"
+
+
+def _add_contents(doc: Document) -> None:
+    """Insert a table of contents covering Heading 1–3 at the template marker.
+
+    It is a real Word TOC field, written with its entries already in place
+    (titles, no page numbers: python-docx cannot lay out pages) and marked for
+    update, so Word offers to refresh it when the document is opened and then
+    fills in the page numbers. Declined, the list of titles still stands."""
+    entries = []
+    first = None
+    placeholder = None
+    for para in doc.paragraphs:
+        if para.text.strip() == "{CONTENTS}":
+            placeholder = para
+        name = (para.style.name or "") if para.style is not None else ""
+        match = re.fullmatch(r"Heading ([123])", name)
+        text = re.sub(r"\s+", " ", para.text).strip()
+        if not match or not text:
+            continue
+        if first is None:
+            first = para
+        entries.append((int(match.group(1)), text))
+    anchor = placeholder if placeholder is not None else first
+    if anchor is None or not entries:
+        return
+
+    def before(text: str = ""):
+        para = anchor.insert_paragraph_before(text)
+        para.style = doc.styles["Normal"]
+        return para
+
+    title = before(CONTENTS_TITLE)
+    title.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    for run in title.runs:
+        run.bold = True
+        run.font.size = Pt(14)
+        run.font.name = "Arial"
+    top = min(level for level, _text in entries)
+    last = None
+    for index, (level, text) in enumerate(entries):
+        para = before()
+        if index == 0:
+            _field_run(para, "begin", dirty=True)
+            _instr_run(para, ' TOC \\o "1-3" \\h \\z \\u ')
+            _field_run(para, "separate")
+        run = para.add_run(text)
+        run.font.size = Pt(10 if level > top else 11)
+        run.font.name = "Arial"
+        run.bold = level == top
+        para.paragraph_format.left_indent = Cm(0.6 * (level - top))
+        para.paragraph_format.space_after = Pt(2)
+        last = para
+    _field_run(last, "end")
+    if placeholder is not None:
+        placeholder._p.getparent().remove(placeholder._p)
+    else:
+        before().add_run().add_break(WD_BREAK.PAGE)
+
+
+def _bridge_title(bridge_doc: Document, code_name: str) -> str:
+    """«ΚΑΛΛΙΘΕΑΣ 1 (ΚΡ_018_ΚΑΛ)» from the chapter's own heading, else the code."""
+    for para in bridge_doc.paragraphs:
+        if para.style is not None and (para.style.name or "") == "Heading 3" and para.text.strip():
+            return re.sub(r"^\s*\d+\.\s*", "", para.text.strip()) or code_name
+    return code_name
 
 
 _BRIDGE_HEADING = re.compile(r"^(\s*)\d+(?=\.(?!\d))")    # «7.<tab>…», not «7.1 …»
@@ -844,9 +1128,6 @@ def assemble_region_report(
     for para in _iter_paragraphs(region_doc):
         _replace_in_paragraph(para, region_tags)
 
-    # Insert TOC at {CONTENTS}
-    _insert_toc(region_doc)
-
     # Replace logo images
     if logo_path:
         _replace_logos_in_doc(region_doc, logo_path)
@@ -879,6 +1160,7 @@ def assemble_region_report(
         _copy_styles_from_source(region_doc, Document(str(bridge_paths[0])))
 
     composer = Composer(region_doc)
+    findings = []
 
     for seq, bridge_path in enumerate(bridge_paths, start=1):
         print(f"  Appending {bridge_path.name}...")
@@ -893,6 +1175,14 @@ def assemble_region_report(
         _renumber_bridge_chapter(bridge_doc, seq, code_name)
         # Remove the per-bridge trailing Ellada 2.0 logo; the region report adds its own at the end
         _strip_trailing_logo(bridge_doc)
+        # ... and the page break the chapter ends with: the break before the
+        # next chapter is added below, and two in a row left a blank page
+        _strip_trailing_page_breaks(bridge_doc)
+        _level_subheadings(bridge_doc)
+        try:
+            findings.append((_bridge_title(bridge_doc, code_name), _chapter_findings(bridge_doc)))
+        except Exception as exc:
+            print(f"  ! {bridge_path.name}: findings not read ({exc})")
 
         # Start each bridge on a new page (except the first, which is right after B heading)
         if seq > 1:
@@ -901,7 +1191,18 @@ def assemble_region_report(
 
     # Save the merged document
     _enforce_report_formatting(composer.doc)
+    if findings:
+        try:
+            _add_findings_chapter(composer.doc, findings)
+            print(f"  [OK] Added «{C_SECTION_HEADING}» ({len(findings)} bridge(s))")
+        except Exception as exc:
+            print(f"  ! «{C_SECTION_HEADING}» not added: {exc}")
     add_ellada2_logo(composer.doc)
+    for step in (_add_contents, _add_page_numbers):
+        try:
+            step(composer.doc)
+        except Exception as exc:
+            print(f"  ! {step.__name__} failed: {exc}")
     version = report_stamp.stamp(composer.doc, 'Pilot')
     out_path.parent.mkdir(parents=True, exist_ok=True)
     composer.save(str(out_path))

@@ -123,6 +123,22 @@ filled. Both templates had their Greek stored double-encoded (UTF-8 read as
 cp1253, so «Πίνακας 1» rendered as «Ξ Ξ―Ξ½Ξ±ΞΊΞ±Ο‚ 1» in delivered reports); the
 files are repaired and the loaders repair again defensively at run time.
 
+### What the assembly adds (23/12/2026)
+
+- **Contents list** before the first heading: a Word TOC field (Heading 1–3) written with its
+  titles; Word fills the page numbers when the document is opened and the update accepted.
+- **Page numbers**, centred in the footer of the body (not on the cover).
+- **One page break between bridge chapters**: a chapter's own trailing page break is removed
+  (`main._strip_trailing_page_breaks`), so no blank page follows a chapter.
+- **Closing chapter «Γ. Προβλήματα που εντοπίστηκαν και προτάσεις αντιμετώπισης»**: one table
+  row per bridge, read from that bridge's own chapter, then one proposal per kind of finding.
+  Only three kinds are reported, on purpose: a sensor without a measurement at the end of the
+  period, a status outside the accepted limits, a bridge without registered sensors. A bridge
+  with none reads «Δεν διαπιστώθηκαν προβλήματα.» Influence lines, battery readings and data
+  the program could not fetch are never listed.
+- Each bridge chapter states its period before section N.1: «Η περίοδος της Πιλοτικής
+  Λειτουργίας της γέφυρας … είναι από … έως … (UTC).»
+
 ### Placeholders replaced in `region_template.docx`
 
 | Placeholder | Value |
@@ -389,7 +405,9 @@ python run_region.py ΚΜΑ --dry-run            :: the plan for every bridge; n
   by sample count are no longer used; when no event clears the threshold the report says so.
 - **Data consumption has no fallback figure.** When the MySQL reading is not available the
   report says so; the "(est.)" value it used to print was the size of this program's own API
-  downloads, not the gateways' cellular consumption.
+  downloads, not the gateways' cellular consumption. The MySQL server is `20.123.85.147:3306`
+  (`SQL_HOST`; since 24/12/2026, `resensys.net` is read as that host) with the login in
+  `SQL_USERNAME` / `SQL_PASSWORD`, which the app exports.
 
 ## Measurement source
 

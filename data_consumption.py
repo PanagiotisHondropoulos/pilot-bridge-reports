@@ -20,7 +20,11 @@ load_dotenv(secrets_dir / ".env")
 
 MYSQL_USER = os.getenv("SQL_USERNAME")
 MYSQL_PASSWORD = os.getenv("SQL_PASSWORD")
-MYSQL_HOST = os.getenv("SQL_HOST", "resensys.net")
+# 20.123.85.147 since 24/12/2026 (resensys.net:3306 is not reachable); a
+# "resensys.net" still stored in a credentials.json means that same server.
+MYSQL_HOST = os.getenv("SQL_HOST") or "20.123.85.147"
+if MYSQL_HOST.strip().lower() == "resensys.net":
+    MYSQL_HOST = "20.123.85.147"
 MYSQL_PORT = int(os.getenv("SQL_PORT", "3306"))
 
 _MYSQL_FALLBACK_HOSTS: list[str] = []
