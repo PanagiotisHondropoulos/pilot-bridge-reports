@@ -36,6 +36,7 @@ import requests
 from docx import Document
 from docx.shared import Pt, Cm, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
 from docx.oxml.shared import qn
 from docxcompose.composer import Composer
 
@@ -43,6 +44,9 @@ import cover_page
 import report_preamble
 import report_stamp                    # which code produced the report (docx properties)
 import docx_pictures                  # pictures python-docx refuses, re-encoded (bridge_common)
+from influence_lines import InfluenceLine, load_influence_lines, select_influence_lines, stage_onedrive_influence_lines
+from pilot_measurements import add_source_argument, measurement_source
+
 
 # ---------------------------------------------------------------------------
 # Re-use all helpers from main.py
@@ -61,6 +65,7 @@ from main import (
     safe_filename,
 )
 from bridge_info import fetch_bridge
+from pilot_measurements import pilot_dated_metadata
 
 PLACEHOLDER_RE = re.compile(r"\{([A-Z0-9_]+)\}")
 
@@ -155,7 +160,7 @@ def _collect_date_range(code_names: list[str]) -> tuple[str, str]:
     starts, finishes = [], []
     for code_name in code_names:
         try:
-            data = fetch_bridge(code_name)
+            data = pilot_dated_metadata(code_name, fetch_bridge(code_name))
             for region in data.get("regions", []):
                 for bridge in region.get("bridges", []):
                     for site in bridge.get("sites", []):
@@ -177,16 +182,27 @@ def _collect_date_range(code_names: list[str]) -> tuple[str, str]:
 # Table of contents insertion
 # ---------------------------------------------------------------------------
 def _insert_toc(doc: Document) -> None:
-    """Remove the {CONTENTS} placeholder paragraph (TOC is skipped to avoid docx corruption)."""
-    for i, para in enumerate(doc.paragraphs):
-        full_text = "".join(r.text for r in para.runs)
-        if "{CONTENTS}" not in full_text and "{CONTENTS}" not in para.text:
+    """Replace the contents placeholder with an updateable Word TOC."""
+    for para in doc.paragraphs:
+        if "{CONTENTS}" not in para.text:
             continue
-        # Clear the placeholder paragraph instead of removing the element to avoid
-        # corrupting python-docx's internal body state, which breaks later append order.
         para.clear()
         para.style = doc.styles["Normal"]
-        print("  [OK] Removed {CONTENTS} placeholder (TOC skipped)")
+        start = OxmlElement("w:fldChar")
+        start.set(qn("w:fldCharType"), "begin")
+        start.set(qn("w:dirty"), "true")
+        para.add_run()._r.append(start)
+        instruction = OxmlElement("w:instrText")
+        instruction.set(qn("xml:space"), "preserve")
+        instruction.text = r' TOC \o "2-5" \h \z '
+        para.add_run()._r.append(instruction)
+        separator = OxmlElement("w:fldChar")
+        separator.set(qn("w:fldCharType"), "separate")
+        para.add_run()._r.append(separator)
+        para.add_run("Περιεχόμενα — ενημερώστε το πεδίο στο Word (F9).")
+        end = OxmlElement("w:fldChar")
+        end.set(qn("w:fldCharType"), "end")
+        para.add_run()._r.append(end)
         return
     print("  ! {CONTENTS} placeholder not found — skipping TOC")
 
@@ -397,6 +413,7 @@ def _generate_bridge_docx(
     session = None,
     csrftoken: str = "",
     region_code: str = "",
+    source_influence_lines: list[InfluenceLine] | None = None,
 ) -> Optional[Path]:
     """Render and enrich a single bridge .docx via main.generate_bridge_docx.
 
@@ -422,6 +439,7 @@ def _generate_bridge_docx(
         session=session,
         csrftoken=csrftoken,
         region_code=region_code,
+        source_influence_lines=source_influence_lines,
     )
 
 
@@ -575,6 +593,7 @@ def generate_region_report(
     out_path: Path,
     skip_bridge_gen: bool = False,
     force: bool = False,
+    influence_lines_dir: Path | None = None,
 ) -> bool:
     """True when the region report was assembled -- also when some bridges
     had no chapter and were left out (named in the log and in
@@ -618,6 +637,19 @@ def generate_region_report(
     if not code_names:
         print("No bridges found. Aborting.")
         return False
+
+    source_lines = {}
+    if influence_lines_dir is not None:
+        if skip_bridge_gen:
+            raise ValueError("--influence-lines-dir requires bridge generation")
+        source_lines = select_influence_lines(load_influence_lines(influence_lines_dir), code_names)
+        if not any(source_lines.values()):
+            raise ValueError(f"No influence lines match the selected bridges in {influence_lines_dir}")
+    elif not skip_bridge_gen:
+        pending = [code for code in code_names if force or not (out_path.parent / f"{code}.docx").exists()]
+        source_lines = stage_onedrive_influence_lines(
+            pending, out_path.parent, region_code=region_meta.get("region_code", "") if region_api_name else "",
+        )
 
     # --- Step 2: date range ---
     print("Collecting pilot date range...")
@@ -676,11 +708,12 @@ def generate_region_report(
     else:
         # Shared Resensys session for all bridges in this region
         session, csrftoken = None, ""
-        try:
-            from bridge_info import resensys_login
-            session, csrftoken = resensys_login()
-        except Exception as exc:
-            print(f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
+        if measurement_source() == "api":
+            try:
+                from bridge_info import resensys_login
+                session, csrftoken = resensys_login()
+            except Exception as exc:
+                print(f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
 
         from report_batch import run_with_deferral, gave_up_count
 
@@ -694,10 +727,11 @@ def generate_region_report(
                 bridge_template=bridge_template,
                 out_dir=out_dir,
                 global_tags={},
-                force=force,
+                force=force or influence_lines_dir is not None,
                 session=session,
                 csrftoken=csrftoken,
                 region_code=region_code_of(code_name),
+                source_influence_lines=source_lines.get(code_name),
             )
             if bp:
                 made[code_name] = Path(bp)
@@ -973,7 +1007,11 @@ def main() -> None:
         action="store_true",
         help="Regenerate all per-bridge .docx files even if they already exist in the output dir.",
     )
+    ap.add_argument("--influence-lines-dir", type=Path,
+                    help="Local PNG/TXT pairs for the selected bridges")
+    add_source_argument(ap)
     args = ap.parse_args()
+    os.environ["PILOT_MEASUREMENT_SOURCE"] = args.measurement_source
 
     out_path = args.out
     if out_path is None:
@@ -991,6 +1029,7 @@ def main() -> None:
         out_path=out_path,
         skip_bridge_gen=args.skip_bridge_gen,
         force=args.force,
+        influence_lines_dir=args.influence_lines_dir,
     )
     if not assembled:
         sys.exit(2)  # the batch scripts check the exit code, not the output

@@ -391,10 +391,27 @@ python run_region.py ΚΜΑ --dry-run            :: the plan for every bridge; n
   report says so; the "(est.)" value it used to print was the size of this program's own API
   downloads, not the gateways' cellular consumption.
 
+## Measurement source
+
+Pilot reports default to `--measurement-source db`. The bridge and regional
+runners can select the Resensys API with `--measurement-source api`. Legacy
+batch scripts read `PILOT_MEASUREMENT_SOURCE`.
+
+Database mode uses the demo service's read-only reader and its TLS configuration.
+It verifies sensor registration and uses the selected database for figures and
+historical status tables. The status tables show the last available sample on
+the final reporting day (UTC) without assigning a condition verdict. Charts and
+temporary caches are isolated by run. Bridge metadata, photos and OneDrive
+influence lines retain their own sources.
+
+Use `--influence-lines-dir` on `region_report.py` to load validated PNG/TXT
+pairs and notes from a local export. Otherwise the runners stage OneDrive
+influence lines for the requested bridges.
+
 ## Server: Old server / New server
 
-Two Resensys v3 servers can be used. **New server** (the default since
-30/10/2026) is Resensys's read-only staging API,
+API mode supports two Resensys v3 servers. **New server** is Resensys's
+read-only staging API,
 `https://greece-api.resensys.cloud/staging/api/v3`, with its own key (sent in
 the same `X-API-Key` header). **Old server** is the server used until then,
 `https://greece-api.resensys.cloud/api/v3`.
@@ -404,13 +421,13 @@ and passed to this project; nothing needs setting here. Run on its own:
 
 | Variable | Meaning |
 | --- | --- |
-| `RESENSYS_API_SERVER` | `old` selects the old server; unset or `new` uses the New server |
-| `API_KEY_NEW` | the New server's key; if unset, `API_KEY_NEW` from the GUI's `credentials.json`. With no key found anywhere the old server is used, with a warning |
+| `RESENSYS_API_SERVER` | `live` (`old`) is the default in API mode; select `staging` (`new`) explicitly |
+| `API_KEY_NEW` | the New server's key; if unset, `API_KEY_NEW` from the GUI's `credentials.json`. |
 | `RESENSYS_API_ROOT_NEW` | optional: another New server root (default above) |
 | `RESENSYS_API_KEY_HEADER` | optional: the header the key is sent in (default `X-API-Key`) |
 
-The switch is in `bridge_common/resensys_hosts.py`; with the New server selected,
-`API_KEY_NEW` replaces `API_KEY` for every caller.
+The switch is in `bridge_common/resensys_hosts.py`. Staging requests use the
+staging key from the selected profile.
 
 The staging base URL is `https://greece-api.resensys.cloud/staging`, but its
 v3 routes are under `/api/v3`; the bare `/staging/...` answers "This route is

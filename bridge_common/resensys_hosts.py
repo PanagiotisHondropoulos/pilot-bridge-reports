@@ -74,7 +74,7 @@ def _warn_if_not_greek(value: str, env_var: str) -> str:
     if not any(host == g or host.endswith("." + g) for g in _GREEK_HOSTS):
         print(f"  ! {env_var} points at {host!r}, which is NOT the Greek "
               f"deployment. Reports are supposed to use the Greek server "
-              f"only; unset {env_var} unless this host really has moved.",
+              f"only; verify {env_var} if this host has moved.",
               file=sys.stderr)
     return value
 
@@ -84,12 +84,6 @@ _DEFAULT_API_ROOT = "https://greece-api.resensys.cloud/api/v3"
 # The second server, «New server» in the GUI's Settings ▸ Server: Resensys's
 # read-only staging API, same routes under /api/v3, its own key.
 NEW_API_ROOT_DEFAULT = "https://greece-api.resensys.cloud/staging/api/v3"
-# Which server a STANDALONE run uses (29/10/2026). Run from the GUI nothing
-# here applies: the GUI exports the chosen server's root and key as
-# RESENSYS_API_ROOT / API_KEY (server_env below). On its own, a script picks
-# the new server with RESENSYS_API_SERVER=new, optionally
-# RESENSYS_API_ROOT_NEW, and API_KEY_NEW, which becomes the API_KEY every
-# caller reads.
 def _gui_credentials() -> dict:
     """The Smart Bridges GUI's credentials.json, for a standalone run to
     find the New server's root and key in: $RESENSYS_CREDENTIALS, else a
@@ -117,32 +111,24 @@ def _gui_credentials() -> dict:
     return {}
 
 
-# The New server is the default (30/10/2026); RESENSYS_API_SERVER=old keeps
-# the old server. The GUI always exports RESENSYS_API_SERVER, so a report it
-# launches follows its Settings choice whatever the default.
-API_SERVER = (os.getenv("RESENSYS_API_SERVER") or "new").strip().lower()
-if API_SERVER == "new":
-    _gui = _gui_credentials()
-    # A base URL (…/staging, as Edit Credentials stores it) or a full root
-    # (…/staging/api/v3): the v3 routes are under /api/v3 either way.
-    _root = ((os.getenv("RESENSYS_API_ROOT_NEW") or "").strip()
-             or str(_gui.get("API_ROOT_NEW") or "").strip()).rstrip("/")
-    API_ROOT = (_root if _root.endswith("/api/v3") else _root + "/api/v3") if _root else NEW_API_ROOT_DEFAULT
-    _new_key = (os.getenv("API_KEY_NEW") or "").strip() or str(_gui.get("API_KEY_NEW") or "").strip()
-    if _new_key:
-        os.environ["API_KEY"] = _new_key
-        os.environ["RESENSYS_API_ROOT"] = API_ROOT
-        os.environ["RESENSYS_API_V3_URL"] = API_ROOT
-        _header = str(_gui.get("API_KEY_HEADER_NEW") or "").strip()
-        if _header and not os.environ.get("RESENSYS_API_KEY_HEADER"):
-            os.environ["RESENSYS_API_KEY_HEADER"] = _header
-    else:
-        # No key for it anywhere: say so and stay on the old server rather
-        # than send the old key to the staging API, which refuses it.
-        print("[resensys_hosts] The New server server is the default, but no key for it "
-              "was found (API_KEY_NEW, or API_KEY_NEW in the GUI's credentials.json); "
-              "using the old server.", file=sys.stderr)
-        API_SERVER = "old"
+# Resolve the selected profile without changing any configured API key.
+from pathlib import Path
+from dotenv import load_dotenv
+from report_api import resolve_api
+
+load_dotenv(Path(__file__).resolve().parents[1] / "secrets" / ".env", override=False)
+_endpoint_settings = dict(os.environ)
+if not _endpoint_settings.get("RESENSYS_API_V3_URL") and _endpoint_settings.get("RESENSYS_API_ROOT"):
+    _endpoint_settings["RESENSYS_API_V3_URL"] = _endpoint_settings["RESENSYS_API_ROOT"]
+API_PROFILE = resolve_api(_endpoint_settings, allow_custom_header=True)
+if API_PROFILE.server == "staging":
+    API_PROFILE = resolve_api(_endpoint_settings, _gui_credentials(), allow_custom_header=True)
+API_SERVER = "new" if API_PROFILE.server == "staging" else "old"
+API_ROOT = API_PROFILE.root
+API_KEY = API_PROFILE.key
+API_KEY_HEADER = API_PROFILE.header
+del _endpoint_settings
+
 # The portal login (raw water-level charts, acceleration events) and the
 # MySQL login (data consumption), for a STANDALONE run: from the GUI's
 # credentials.json, like the New server's key above, when the environment
@@ -159,11 +145,6 @@ if not all(os.getenv(env_name) for env_name, _ in _LOGIN_KEYS):
         if _value and not os.getenv(_env_name):
             os.environ[_env_name] = _value
     del _gui_logins
-if API_SERVER != "new":
-    API_ROOT = os.getenv("RESENSYS_API_ROOT") or _DEFAULT_API_ROOT
-    if API_ROOT != _DEFAULT_API_ROOT:
-        _warn_if_not_greek(API_ROOT, "RESENSYS_API_ROOT")
-
 # Legacy web portal (session-cookie auth) -- /login, /ajax/plot_if_active/, ...
 _DEFAULT_PORTAL_HOST = "greece.resensys.cloud"
 PORTAL_HOST = os.getenv("RESENSYS_PORTAL_HOST") or _DEFAULT_PORTAL_HOST

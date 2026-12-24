@@ -8,6 +8,8 @@ during a specified time period.
 from __future__ import annotations
 
 import os
+import re
+from datetime import datetime, timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 import mysql.connector
@@ -24,28 +26,58 @@ MYSQL_PORT = int(os.getenv("SQL_PORT", "3306"))
 _MYSQL_FALLBACK_HOSTS: list[str] = []
 
 
-def get_site_data_consumption(start_utc: str, end_utc: str, site_ids: list[str]) -> float | None:
-    """
-    Returns total data consumption in MB from gateways in specified time period.
+def _sum_gateway_usage(start_utc, end_utc, site_ids, select):
+    start = datetime.fromisoformat(start_utc)
+    end = datetime.fromisoformat(end_utc)
+    finish_operator = "<="
+    if len(end_utc) == 10:
+        end += timedelta(days=1)
+        finish_operator = "<"
 
-    Args:
-        start_utc: Start time in UTC format (e.g., "2025-06-06")
-        end_utc: End time in UTC format (e.g., "2025-08-06")
-        site_ids: List of site/sensor IDs to query
+    sites = list(dict.fromkeys(site_ids))
+    if not sites or any(not re.fullmatch(r"[0-9A-Fa-f]{2}-[0-9A-Fa-f]{2}", sid) for sid in sites):
+        print("     ! Missing or invalid gateway site ID")
+        return None
 
-    Returns:
-        Total data consumption in MB as float, or None if unable to query.
+    total_bytes = 0
+    complete = True
+    for sid in sites:
+        key = sid.replace("-", "")
+        sql = (
+            f"SELECT SUM(Optional) FROM `Data_{key}`.`Data.0000{key}.{key}.3003` "
+            f"WHERE Time >= %s AND Time {finish_operator} %s"
+        )
+        try:
+            rows = select(sql, (start, end))
+        except Exception as exc:
+            print(f"     ! MySQL consumption query failed for {sid} ({type(exc).__name__})")
+            complete = False
+            continue
+        subtotal = rows[0][0] if rows else None
+        if subtotal is None:
+            print(f"     ! MySQL {sid}: no recorded consumption")
+            complete = False
+        else:
+            site_bytes = int(subtotal)
+            total_bytes += site_bytes
+            print(f"     MySQL {sid}: {site_bytes / 1_000_000:.4f} MB")
+    return total_bytes / 1_000_000 if complete else None
+
+
+def get_site_data_consumption(start_utc: str, end_utc: str, site_ids: list[str], *, select=None) -> float | None:
+    """Get measured cellular MB for all sites, including the final calendar day.
+
+    DB reports pass the active read-only SELECT method. API reports use the
+    separately configured MySQL connection. An incomplete total is unavailable.
     """
+    if select is not None:
+        return _sum_gateway_usage(start_utc, end_utc, site_ids, select)
+
     if not MYSQL_USER or not MYSQL_PASSWORD:
         print("     ! MySQL credentials not found in secrets/.env")
         return None
 
-    total = 0.0
-    success_count = 0
-    fail_count = 0
     hosts_to_try = [MYSQL_HOST] + [h for h in _MYSQL_FALLBACK_HOSTS if h != MYSQL_HOST]
-
-    conn = None
     for host in hosts_to_try:
         try:
             conn = mysql.connector.connect(
@@ -56,46 +88,22 @@ def get_site_data_consumption(start_utc: str, end_utc: str, site_ids: list[str])
                 use_pure=True,
                 connect_timeout=15,
             )
-            print(f"     MySQL connected to {host}")
-            break
         except Exception as exc:
-            print(f"     ! MySQL connection to {host} failed: {exc}")
-            conn = None
+            print(f"     ! MySQL consumption connection failed ({type(exc).__name__})")
+            continue
 
-    if conn is None:
-        print("     ! Could not connect to MySQL on any host")
-        return None
-
-    cur = None
-    try:
-        cur = conn.cursor()
-        for sid in site_ids:
-            sid_clean = sid.replace("-", "")
-            sql = f"""
-            SELECT SUM(Optional)/1000000 AS Data_Consumption_Total_MB 
-            FROM `Data_{sid_clean}`.`Data.0000{sid_clean}.{sid_clean}.3003` 
-            WHERE Time BETWEEN "{start_utc}" AND "{end_utc}";
-            """
+        try:
+            cur = conn.cursor()
             try:
-                cur.execute(sql)
-                result = cur.fetchall()
-                subtotal = result[0][0] if result else 0.0
-                if subtotal is not None:
-                    total += float(subtotal)
-                    success_count += 1
-                    print(f"     MySQL {sid}: {float(subtotal):.4f} MB")
-                else:
-                    total += 0.0
-                    success_count += 1
-                    print(f"     MySQL {sid}: 0 MB (no data)")
-            except Exception as exc:
-                print(f"     ! MySQL query failed for {sid}: {exc}")
-                fail_count += 1
-    finally:
-        if cur:
-            cur.close()
-        if conn:
+                def query(sql, params):
+                    cur.execute(sql, params)
+                    return cur.fetchall()
+
+                return _sum_gateway_usage(start_utc, end_utc, site_ids, query)
+            finally:
+                cur.close()
+        finally:
             conn.close()
 
-    print(f"     MySQL summary: {success_count} OK, {fail_count} failed, {total:.4f} MB total")
-    return total if success_count > 0 else None
+    print("     ! Could not connect to MySQL on any host")
+    return None

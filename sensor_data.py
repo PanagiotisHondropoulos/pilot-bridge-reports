@@ -18,7 +18,7 @@ import sys as _bc_sys
 _BC_DIR = _bc_os.path.normpath(_bc_os.path.join(_bc_os.path.dirname(_bc_os.path.abspath(__file__)), "bridge_common"))
 if _BC_DIR not in _bc_sys.path:  # shared modules: see bridge_common/README.md
     _bc_sys.path.insert(0, _BC_DIR)
-from resensys_hosts import API_ROOT
+from resensys_hosts import API_KEY, API_KEY_HEADER, API_ROOT
 
 import os
 from datetime import datetime as _dt
@@ -38,12 +38,12 @@ import requests
 from api_rate_limiter import (acquire_slot, is_client_error, note_server_failure, note_success,
                               release_slot, retry_after_seconds, wait_for_gap)
 import api_bytes_tracker
+from pilot_measurements import active_database, portal_plot_points
 
 from dotenv import load_dotenv
 
 secrets_dir = Path(__file__).parent / "secrets"
 load_dotenv(secrets_dir / ".env")
-API_KEY = os.getenv("API_KEY")
 
 RESENSYS_API_ROOT = API_ROOT
 
@@ -148,8 +148,7 @@ def _fetch_with_retry(url: str, payload: str, headers: dict,
         release_slot()
 
 
-def _v3_response(sid: str, did: str, df_code: str, t_start: str, t_end: str,
-                 downsample: str | None = None) -> dict:
+def _v3_response(sid: str, did: str, df_code: str, t_start: str, t_end: str) -> dict:
     """One /data_acquire series, through the shared fetcher (resensys_v3).
 
     Block cache, pacing, retries and give-up accounting are resensys_v3's,
@@ -161,11 +160,10 @@ def _v3_response(sid: str, did: str, df_code: str, t_start: str, t_end: str,
     """
     _raise_if_cancelled()
     import resensys_v3
-    if not resensys_v3.API_KEY:
-        resensys_v3.configure(api_key=os.getenv("API_KEY") or API_KEY or "",
-                              api_root=RESENSYS_API_ROOT, alt_api_roots=[])
-    return resensys_v3.fetch_response(sid, did, df_code, t_start, t_end,
-                                      downsample=downsample)
+    if active_database() is None and not resensys_v3.API_KEY:
+        resensys_v3.configure(api_key=API_KEY or "",
+                              api_root=RESENSYS_API_ROOT, api_key_header=API_KEY_HEADER, alt_api_roots=[])
+    return resensys_v3.fetch_response(sid, did, df_code, t_start, t_end)
 
 
 try:  # give-ups are counted by the shared batch module
@@ -176,15 +174,17 @@ except ImportError:  # pragma: no cover
 
 
 def _api_configured() -> bool:
+    if active_database() is not None:
+        return True
     try:
         import resensys_v3
-        return bool(resensys_v3.API_KEY or os.getenv("API_KEY") or API_KEY)
+        return bool(resensys_v3.API_KEY or API_KEY)
     except Exception:
-        return bool(os.getenv("API_KEY") or API_KEY)
+        return bool(API_KEY)
 
 
 def _fetch_strain_data(sid: str, did: str, t_start: str, t_end: str) -> dict:
-    return _v3_response(sid, did, "32000", t_start, t_end, "H1")
+    return _v3_response(sid, did, "32000", t_start, t_end)
 
 
 def _fetch_temperature_data(sid: str, did: str, t_start: str, t_end: str) -> dict:
@@ -194,7 +194,7 @@ def _fetch_temperature_data(sid: str, did: str, t_start: str, t_end: str) -> dic
 def _fetch_hpa_data(sid: str, did: str, t_start: str, t_end: str, axis: str = "HPA-Z") -> dict:
     # Each axis by its own DF code: the server ignores "Q", so the former
     # DF 33000 + Q request returned the Z axis for X and Y too.
-    return _v3_response(sid, did, axis, t_start, t_end, "H1")
+    return _v3_response(sid, did, axis, t_start, t_end)
 
 
 # ---------------------------------------------------------------------------
@@ -335,7 +335,7 @@ def _parse_hpa_to_df(resp: dict) -> pd.DataFrame | None:
             df["Time"] = pd.to_datetime(df["Time"], errors="coerce", utc=True)
     except Exception:
         df["Time"] = pd.to_datetime(df["Time"], errors="coerce", utc=True)
-    df = df.dropna(subset=["Time", "Value"]).sort_values("Time").reset_index(drop=True)
+    df = df.dropna(subset=["Time", "Value"]).sort_values("Time", kind="stable").reset_index(drop=True)
     return df if not df.empty else None
 
 
@@ -372,92 +372,60 @@ from strain_cleaning import clean_frame
 from strain_cleaning_guard import cleaning_applicable, cleaning_log_lines, skip_message
 
 
-def _temperature_compensate_strain(strain_resp, temp_resp, *, e0=None,
-                                   tolerance="2h", min_points=20,
-                                   sensor_name="", bridge_name="", strain_df=None):
-    """Thermal compensation only. `strain_df` (ts_sec/value columns), when
-    given, is used instead of parsing strain_resp -- process_strain_data
-    passes the frame it has already parsed AND cleaned, so the cleaning
-    (gaps, re-zeros, settling, burst samples -- strain_cleaning) is its
-    own step upstream of this one, not something this function does."""
-    t_list = _extract_xy(temp_resp, time_key="Time")
-    if strain_df is not None:
-        s_list = [strain_df[["ts_sec", "value"]].to_numpy().tolist()] if not strain_df.empty else []
-    else:
-        s_list = _extract_xy(strain_resp, time_key="Time")
-    if not s_list or not t_list:
-        return None, {"ok": False, "reason": "Missing strain or temperature series"}
-    s = pd.DataFrame(s_list[0], columns=["ts_sec", "strain"])
-    t = pd.DataFrame(t_list[0], columns=["ts_sec", "temp"])
-    s["ts_sec"] = pd.to_numeric(s["ts_sec"], errors="coerce")
-    t["ts_sec"] = pd.to_numeric(t["ts_sec"], errors="coerce")
-    s["strain"] = pd.to_numeric(s["strain"], errors="coerce")
-    t["temp"] = pd.to_numeric(t["temp"], errors="coerce")
-    s = s.dropna().sort_values("ts_sec")
-    t = t.dropna().sort_values("ts_sec")
-    if s.empty or t.empty:
-        return None, {"ok": False, "reason": "No valid numeric data after cleaning"}
-    t_renamed = t.rename(columns={"temp": "value"})
-    t_renamed, _ = detect_and_convert_celsius(
-        t_renamed, sensor_name=sensor_name, bridge_name=bridge_name,
-        value_field=response_value_field(temp_resp))
-    t["temp"] = t_renamed["value"]
-    if e0 is not None:
-        s["strain"] = s["strain"] - e0
-    tol = pd.Timedelta(tolerance).total_seconds()
-    merged = pd.merge_asof(s, t, on="ts_sec", direction="nearest", tolerance=tol).dropna(subset=["temp"])
-    n_pairs = len(merged)
-    if n_pairs < min_points:
-        return None, {"ok": False, "reason": f"Too few paired points ({n_pairs}<{min_points})", "pairs": n_pairs}
-    strain_vals = merged["strain"].to_numpy(float)
-    temp_vals = merged["temp"].to_numpy(float)
-    ts_sec_vals = merged["ts_sec"].to_numpy(float)
-    _t, eps_mech, alpha, intercept = thermal_compensate(ts_sec_vals, temp_vals, strain_vals)
-    print(f"  Temperature compensation (Theil-Sen): slope={alpha:.3f} ue/C, "
-          f"intercept={intercept:.2f} ue, T_ref=mean={np.mean(temp_vals):.1f} C")
-    ts_iso = pd.to_datetime(merged["ts_sec"], unit="s", utc=True).astype(str).to_list()
-    raw_paired = [[ts, float(y)] for ts, y in zip(ts_iso, strain_vals)]
-    comp_paired = [[ts, float(y)] for ts, y in zip(ts_iso, eps_mech)]
-    out = {
-        "series": [
-            {"name": "strain_raw_paired", "data": raw_paired},
-            {"name": "strain_temp_comp", "data": comp_paired},
-        ]
-    }
-    info = {
-        "ok": True, "pairs": int(n_pairs), "alpha_cte": float(alpha),
-        "intercept": float(intercept),
-        "e0": float(e0) if e0 is not None else None,
-        "tolerance": str(tolerance), "eps_mech": eps_mech,
-    }
-    return out, info
+def _temperature_compensate_strain(plot_points, clean_strain, temperature, *, e0=None):
+    """Fit on cleaned pairs and apply the correction to the portal plot points."""
+    comparison = plot_points.assign(compensated=np.nan)
+    if clean_strain.empty or temperature.empty:
+        return comparison
+
+    # Keep the existing two-hour nearest-temperature match and fit reference.
+    temperatures = temperature.rename(columns={"value": "temperature"})
+    tolerance = 2 * 60 * 60
+    fit = pd.merge_asof(
+        clean_strain, temperatures, on="ts_sec", direction="nearest", tolerance=tolerance,
+    ).dropna(subset=["temperature"])
+    if len(fit) < 20 or fit["temperature"].nunique() < 2:
+        return comparison
+
+    reference = fit["temperature"].mean()
+    _, _, slope, intercept = thermal_compensate(
+        fit["ts_sec"], fit["temperature"], fit["value"] - (e0 or 0),
+    )
+    print(f"  Temperature compensation (Theil-Sen): slope={slope:.3f} ue/C, "
+          f"intercept={intercept:.2f} ue, T_ref=mean={reference:.1f} C")
+    comparison = pd.merge_asof(
+        comparison, temperatures, on="ts_sec", direction="nearest", tolerance=tolerance,
+    )
+    # Present both curves on the portal's strain scale. The fit's reference
+    # strain offset is a constant and does not change the thermal correction.
+    comparison["compensated"] = (
+        comparison["value"] - slope * (comparison["temperature"] - reference)
+    )
+    return comparison
 
 
 # ---------------------------------------------------------------------------
 # Chart generators
 # ---------------------------------------------------------------------------
 
+def _default_plot_points(frame, value_column, sid, did, df):
+    database = active_database()
+    precision = database.plot_precision(sid, did, df) if database is not None else None
+    return portal_plot_points(frame, value_column, precision)
+
+
 def _create_raw_strain_chart(df, sensor_name, out_path):
     fig, ax = plt.subplots(figsize=(12, 6))
     fig.patch.set_facecolor("white")
     ax.set_facecolor("white")
-    values = df["value"].copy()
-    rolling_window = 2
-    values_ma = values.rolling(rolling_window, min_periods=1, center=True).mean()
-    ax.plot(df["time"], values, color="#d1d5db", linewidth=0.8, label="Raw")
-    ax.plot(df["time"], values_ma, color="#0066cc", linewidth=1.4, label="Κυλιόμενος μέσος")
-    ax.set_ylabel("Strain-xx-high_rate(us)", fontsize=16)
-    ax.set_xlabel("Time", fontsize=16)
+    ax.plot(df["time"], df["value"], color="#0066cc", linewidth=1.2)
+    ax.set_ylabel("Strain (με)", fontsize=16)
+    ax.set_xlabel("Time (UTC)", fontsize=16)
     ax.tick_params(axis="both", labelsize=12)
     ax.grid(True, which="major", axis="y", color="lightgray", linewidth=0.5, alpha=0.5)
     ax.grid(True, which="major", axis="x", color="lightgray", linewidth=0.5, alpha=0.5)
     ax.set_axisbelow(True)
-    locator = mdates.AutoDateLocator()
-    ax.xaxis.set_major_locator(locator)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d"))
-    ax.xaxis.set_minor_locator(mdates.MonthLocator())
-    ax.xaxis.set_minor_formatter(mdates.DateFormatter("%b"))
-    ax.legend(fontsize=12, loc="best")
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(ax.xaxis.get_major_locator()))
     for spine in ax.spines.values():
         spine.set_linewidth(1.2)
     plt.tight_layout()
@@ -471,16 +439,14 @@ def _create_temperature_chart(df, sensor_name, out_path):
     fig, ax = plt.subplots(figsize=(12, 6))
     fig.patch.set_facecolor("white")
     ax.set_facecolor("white")
-    temp_c = (df["value"] - 32) * 5 / 9
-    time_numeric = (df["time"] - df["time"].min()).dt.total_seconds() / 86400
-    ax.plot(time_numeric, temp_c, color="#0066cc", linewidth=1.2)
+    ax.plot(df["time"], df["value"], color="#0066cc", linewidth=1.2)
     ax.set_ylabel("Internal Temperature (\u00b0C)", fontsize=16)
-    ax.set_xlabel("Time (days)", fontsize=16)
+    ax.set_xlabel("Time (UTC)", fontsize=16)
     ax.tick_params(axis="both", labelsize=12)
     ax.grid(True, which="major", axis="y", color="lightgray", linewidth=0.5, alpha=0.5)
     ax.grid(True, which="major", axis="x", color="lightgray", linewidth=0.5, alpha=0.5)
     ax.set_axisbelow(True)
-    ax.set_xlim(left=0)
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(ax.xaxis.get_major_locator()))
     for spine in ax.spines.values():
         spine.set_linewidth(1.2)
     plt.tight_layout()
@@ -490,29 +456,20 @@ def _create_temperature_chart(df, sensor_name, out_path):
     return out_path
 
 
-def _create_strain_comp_chart(comp_resp, eps_mech, out_path):
-    series_list = _extract_xy(comp_resp)
-    if len(series_list) < 2 or eps_mech is None:
+def _create_strain_comp_chart(df, out_path):
+    if df.empty:
         return None
-    raw = pd.DataFrame(series_list[0], columns=["ts", "y_raw"])
-    cmp = pd.DataFrame(series_list[1], columns=["ts", "y_cmp"])
-    raw["ts"] = pd.to_datetime(raw["ts"], errors="coerce", utc=True)
-    cmp["ts"] = pd.to_datetime(cmp["ts"], errors="coerce", utc=True)
-    raw["y_raw"] = pd.to_numeric(raw["y_raw"], errors="coerce")
-    cmp["y_cmp"] = pd.to_numeric(cmp["y_cmp"], errors="coerce")
-    df = raw.merge(cmp, on="ts", how="inner").dropna().sort_values("ts")
-    eps_mech = np.asarray(eps_mech, dtype=float)
-    if len(eps_mech) != len(df):
-        eps_mech = eps_mech[:len(df)]
     bg, fg, grid = "#ffffff", "#111827", "#e5e7eb"
     raw_color = [0.6, 0.6, 0.6]
     mech_color = [0.1, 0.55, 0.3]
     fig, ax = plt.subplots(1, 1, figsize=(12, 5), dpi=150)
-    raw_centered = df["y_raw"].to_numpy() - np.mean(df["y_raw"].to_numpy())
-    ax.plot(df["ts"], raw_centered, linewidth=1, color=raw_color, label="raw (zero-meaned)")
-    ax.plot(df["ts"], eps_mech, linewidth=2, color=mech_color, label="Διορθωμένο (ε_mechanical)")
-    ax.set_title("ε_mechanical = ε_total − baseline (με)", fontsize=10, loc="left")
-    ax.set_xlabel("Χρόνος", fontsize=14)
+    ax.plot(df["time"], df["value"], linewidth=1, color=raw_color, label="Αρχικές μετρήσεις (portal)")
+    if df["compensated"].notna().any():
+        ax.plot(df["time"], df["compensated"], linewidth=1.5, color=mech_color,
+                label="Θερμοκρασιακά διορθωμένες")
+    else:
+        ax.set_title("Θερμοκρασιακή διόρθωση μη διαθέσιμη", fontsize=10, loc="left")
+    ax.set_xlabel("Χρόνος (UTC)", fontsize=14)
     ax.set_ylabel("Παραμόρφωση (με)", fontsize=14)
     for spine in ax.spines.values():
         spine.set_edgecolor(grid)
@@ -531,15 +488,12 @@ def _create_strain_comp_chart(comp_resp, eps_mech, out_path):
 
 
 def _create_accel_chart(df, sensor_name, axis, out_path):
-    df_plot = df.copy()
-    df_plot["Value"] = df_plot["Value"] - np.mean(df_plot["Value"])
-    if len(df_plot) > 20000:
-        df_plot = df_plot.iloc[::5]
     fig, ax = plt.subplots(figsize=(12, 6))
-    ax.plot(df_plot["Time"], df_plot["Value"], color="#cc0000", linewidth=1.2, label=axis)
+    ax.plot(df["Time"], df["Value"], color="#cc0000", linewidth=1.2, label=axis)
     ax.set_title(sensor_name, fontsize=18, fontweight="bold")
     ax.set_ylabel(f"{axis} (mg)", fontsize=14)
     ax.set_xlabel("Time (UTC)", fontsize=14)
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(ax.xaxis.get_major_locator()))
     ax.legend()
     ax.grid(True, color="lightgray", linewidth=0.5)
     ax.spines["top"].set_visible(False)
@@ -764,15 +718,14 @@ def process_strain_data(
         s_df = pd.DataFrame(s_list[0], columns=["ts_sec", "value"])
         s_df["ts_sec"] = pd.to_numeric(s_df["ts_sec"], errors="coerce")
         s_df["value"] = pd.to_numeric(s_df["value"], errors="coerce")
-        s_df = s_df.dropna().sort_values("ts_sec")
+        s_df = s_df.dropna().sort_values("ts_sec", kind="stable")
+        strain_points = s_df
+        if not s_df.empty:
+            strain_points = _default_plot_points(s_df, "value", sid, did, 32000)
+            strain_points["time"] = pd.to_datetime(strain_points["ts_sec"], unit="s", utc=True)
+            _create_raw_strain_chart(strain_points, name, str(graphs_dir / f"{name}_strain.png"))
 
-        # --- Clean strain: its own step, before anything is computed from
-        # it (raw chart, table statistics, thermal compensation, 14:00
-        # values). Gaps split the record, burst-rate samples are set aside,
-        # the settling around restarts and re-zeros and any fragments are
-        # dropped -- the shared strain_cleaning (identical copy in the GUI
-        # and the Bimonthly reports), behind strain_cleaning_guard's
-        # applicability check and log collapsing. Findings are printed.
+        # Clean the analytical series after plotting the portal readings.
         if not s_df.empty:
             s_df["timestamp"] = pd.to_datetime(s_df["ts_sec"], unit="s", utc=True)
             ok, nominal_s, coverage_s = cleaning_applicable(s_df["timestamp"])
@@ -797,17 +750,10 @@ def process_strain_data(
         t_df = pd.DataFrame(t_list[0] if t_list else [], columns=["ts_sec", "value"])
         t_df["ts_sec"] = pd.to_numeric(t_df["ts_sec"], errors="coerce")
         t_df["value"] = pd.to_numeric(t_df["value"], errors="coerce")
-        t_df = t_df.dropna().sort_values("ts_sec")
+        t_df = t_df.dropna().sort_values("ts_sec", kind="stable")
 
-        if s_df.empty and t_df.empty:
-            continue
-
-        # --- Raw strain chart ---
+        # --- Strain statistics ---
         if not s_df.empty:
-            s_df_dt = s_df.copy()
-            s_df_dt["time"] = pd.to_datetime(s_df_dt["ts_sec"], unit="s", utc=True)
-            _create_raw_strain_chart(s_df_dt, name, str(graphs_dir / f"{name}_strain.png"))
-
             mean_val = s_df["value"].mean()
             min_val = s_df["value"].min()
             max_val = s_df["value"].max()
@@ -820,15 +766,17 @@ def process_strain_data(
             })
 
         # --- Temperature chart ---
+        t_df_c = t_df
         if not t_df.empty:
-            t_df_dt = t_df.copy()
-            t_df_dt["time"] = pd.to_datetime(t_df_dt["ts_sec"], unit="s", utc=True)
-            _create_temperature_chart(t_df_dt, name, str(graphs_dir / f"{name}_temperature.png"))
+            value_field = response_value_field(temp_resp)
+            plot_points = _default_plot_points(t_df, "value", sid, did, 3002)
+            plot_points, _ = detect_and_convert_celsius(
+                plot_points, sensor_name=name, bridge_name=graphs_dir.name, value_field=value_field)
+            plot_points["time"] = pd.to_datetime(plot_points["ts_sec"], unit="s", utc=True)
+            _create_temperature_chart(plot_points, name, str(graphs_dir / f"{name}_temperature.png"))
 
-            t_df_c = t_df.copy()
             t_df_c, _ = detect_and_convert_celsius(
-                t_df_c, sensor_name=name, bridge_name=graphs_dir.name,
-                value_field=response_value_field(temp_resp))
+                t_df.copy(), sensor_name=name, bridge_name=graphs_dir.name, value_field=value_field)
             mean_t = t_df_c["value"].mean()
             min_t = t_df_c["value"].min()
             max_t = t_df_c["value"].max()
@@ -840,18 +788,10 @@ def process_strain_data(
                 "Διακύμανση (μέγ. − ελάχ.) (°C)": round(daily_var_t, 3),
             })
 
-        # --- Temperature compensation + comp chart ---
-        try:
-            comp_resp, fit_info = _temperature_compensate_strain(
-                strain_resp, temp_resp, e0=e0,
-                sensor_name=name, bridge_name=graphs_dir.name,
-                strain_df=s_df,   # the cleaned frame from above
-            )
-            if comp_resp is not None and fit_info.get("ok"):
-                eps_mech = fit_info.get("eps_mech")
-                _create_strain_comp_chart(comp_resp, eps_mech, str(graphs_dir / f"{name}_strain_comp.png"))
-        except Exception as e:
-            print(f"    ! temp compensation failed for {name}: {e}")
+        # --- Temperature compensation + comparison chart ---
+        if not strain_points.empty:
+            comparison = _temperature_compensate_strain(strain_points, s_df, t_df_c, e0=e0)
+            _create_strain_comp_chart(comparison, str(graphs_dir / f"{name}_strain_comp.png"))
 
         # --- Extract 14:00 values ---
         try:
@@ -922,6 +862,8 @@ def process_accel_data(
         print("  No acceleration sensors found")
         return None, {}
 
+    from resensys_v3 import HPA_AXIS_DF
+
     t_start = f"{pilot_start} 00:00:00" if " " not in pilot_start else pilot_start
     t_end = f"{pilot_end} 23:59:59" if " " not in pilot_end else pilot_end
 
@@ -978,9 +920,11 @@ def process_accel_data(
             if df is None or df.empty:
                 continue
 
-            # Clean before anything is computed from the series: the first
-            # hours after installation and clipped spikes are set aside,
-            # and an axis left without a varying signal is not presented.
+            axis_tag = axis.replace("-", "").lower()
+            plot_points = _default_plot_points(df, "Value", sid, did, HPA_AXIS_DF[axis])
+            _create_accel_chart(plot_points, name, axis, str(graphs_dir / f"{name}_{axis_tag}_acceleration.png"))
+
+            # Statistics and event detection use the cleaned series.
             df, cleaning = _clean_accel(df, str(sensor.get("Pilot_Date_Start") or ""))
             if cleaning["settling"] or cleaning["saturated"]:
                 print(f"    {name} {axis}: set aside {cleaning['settling']} reading(s) of the first "
@@ -991,7 +935,7 @@ def process_accel_data(
                 print(f"    ! {name} {axis}: no valid signal ({cleaning['invalid']})")
                 if notes is not None:
                     notes.append(f"Σημείωση: ο άξονας {axis} του αισθητήρα {_shorten_sensor_name(name)} "
-                                 f"δεν έδωσε έγκυρο σήμα ({reason}) και δεν παρουσιάζεται.")
+                                 f"εξαιρέθηκε από τα στατιστικά και την ανίχνευση συμβάντων ({reason}).")
                 continue
 
             mean_val = df["Value"].mean()
@@ -1006,11 +950,6 @@ def process_accel_data(
                 "Μέγιστη τιμή (mg)": round(max_val, 2),
                 "Διακύμανση (μέγ. − ελάχ.) (mg)": round(daily_var, 2),
             })
-
-            axis_tag = axis.replace("-", "").lower()
-
-            # Basic accel chart
-            _create_accel_chart(df, name, axis, str(graphs_dir / f"{name}_{axis_tag}_acceleration.png"))
 
             # Event charts: only what the GUI's RMS "Detect events" finds
             # (shared module rms_event_detection, which owns every

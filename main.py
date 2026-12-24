@@ -27,10 +27,12 @@ import report_preamble
 import copy
 import io
 import json
+import os
 import re
 import shutil
 from pathlib import Path
-from typing import Any, Dict, Iterable
+from tempfile import mkdtemp
+from typing import Any, BinaryIO, Dict, Iterable
 
 import requests
 from docx import Document
@@ -65,10 +67,17 @@ from wls_checker import check_wls
 from wls_raw_charts import generate_wls_charts
 from data_consumption import get_site_data_consumption
 import api_bytes_tracker
+from influence_lines import InfluenceLine, stage_onedrive_influence_lines
+from pilot_measurements import (
+    PilotDatabase, add_source_argument, is_gateway, measurement_source, pilot_dated_metadata,
+)
+from report_api import api_cache_directory
+from resensys_hosts import API_ROOT
 
 PLACEHOLDER_RE = re.compile(r"\{([A-Z0-9_]+)\}")
 
-PILOT_REPORTS_DIR = Path("C:/Users/fgkenas/Globiled/Marina Bagourdi - Μεταβλητές/Πιλοτικές Αναφορές")
+PILOT_REPORTS_DIR = Path(os.getenv("PILOT_REPORTS_DIR") or Path(__file__).resolve().parent / "generated_reports")
+REPORT_GRAPH_ROOT = api_cache_directory(Path("graphs"), API_ROOT)
 
 
 def _copy_to_pilot_reports_dir(path: Path, subdir: str = "") -> None:
@@ -159,32 +168,6 @@ def _cached_fetch_bridge(code_name: str) -> dict:
     return data
 
 
-# Charts and statistics a report run writes into graphs/<bridge>/ and the
-# sections then pick up by pattern.
-_RUN_PRODUCT_PATTERNS = (
-    "*_strain.png", "*_temperature.png", "*_strain_comp.png",
-    "*_acceleration.png", "*_accel_highrate.png", "*_wls.png",
-    "*_strain_stats.csv", "*_temperature_stats.csv", "*_acceleration_stats.csv",
-)
-
-
-def _clear_previous_run_products(graphs_dir: Path) -> None:
-    """Remove the previous run's charts and statistics before this run
-    fetches anything. The sections read graphs/<bridge>/ by file pattern,
-    so whatever an earlier run left there -- another period, or sensors
-    whose fetch fails this time -- went into the new report unmarked."""
-    removed = 0
-    for pattern in _RUN_PRODUCT_PATTERNS:
-        for old in graphs_dir.glob(pattern):
-            try:
-                old.unlink()
-                removed += 1
-            except OSError as exc:
-                print(f"     ! could not remove {old.name}: {exc}")
-    if removed:
-        print(f"     Cleared {removed} file(s) of a previous run from {graphs_dir}")
-
-
 _FETCH_FAILED_TEXT = {
     "strain": "Τα δεδομένα παραμόρφωσης δεν ήταν διαθέσιμα κατά τη σύνταξη της αναφοράς: "
               "η λήψη τους από τον διακομιστή απέτυχε. Η ενότητα δεν έχει συμπληρωθεί.",
@@ -254,6 +237,8 @@ def _check_failure_text(result: dict) -> str:
     straight into the table."""
     err = str((result or {}).get("error") or "")
     low = err.lower()
+    if "staging" in low:
+        return "Ο έλεγχος δεν διατίθεται στο δοκιμαστικό API (staging)"
     if "api_key" in low:
         return "Ο έλεγχος δεν εκτελέστηκε: δεν έχει οριστεί κλειδί πρόσβασης στον διακομιστή"
     if "timed out" in low or "timeout" in low:
@@ -369,7 +354,7 @@ def _run_all_checkers(sensors: list, skip: tuple[str, ...] = ()) -> dict[str, di
     from concurrent.futures import ThreadPoolExecutor, as_completed
     strain_sensors = [s for s in sensors if "strain" in (s.get("type") or "").lower()] if sensors else []
     accel_only = [s for s in sensors if (s.get("type") or "").lower() in ("accelerometer", "accel", "vibration")] if sensors else []
-    gw_sensors = [s for s in sensors if (s.get("type") or "").lower() in ("gateway", "gateaway", "gw", "snmx")] if sensors else []
+    gw_sensors = [s for s in sensors if is_gateway(s)] if sensors else []
     wl_sensors = [s for s in sensors if _is_water_level_sensor(s)] if sensors else []
 
     results: dict[str, dict] = {}
@@ -559,7 +544,11 @@ def _replace_in_paragraph(paragraph, tags: Dict[str, str]) -> None:
     if "{" in full_text:
         def repl(match: re.Match) -> str:
             return tags.get(match.group(1), match.group(0))
-        new_text = PLACEHOLDER_RE.sub(repl, full_text)
+        template_text = full_text
+        if "ROADWAY_WIDTH_DISPLAY" in tags:
+            template_text = re.sub(r"{BRIDGE_INFO_DIASTASEIS_ODOSTRWMATOS_0}\s*m\b", "{ROADWAY_WIDTH_DISPLAY}", template_text)
+            template_text = re.sub(r"\+?{Z_HEIGHT}\s*m\b", "{Z_HEIGHT_DISPLAY}", template_text)
+        new_text = PLACEHOLDER_RE.sub(repl, template_text)
         if new_text != full_text and paragraph.runs:
             paragraph.runs[0].text = new_text
             for run in paragraph.runs[1:]:
@@ -631,21 +620,27 @@ def _replace_image_placeholders(doc, tags: Dict[str, str]) -> None:
 
     If the image cannot be fetched the placeholder is cleared (left empty).
     """
-    image_url = tags.get("BRIDGE_INFO_IMAGE", "")
-    image_buf = _download_image(image_url) if image_url else None
-
+    primary = tags.get("BRIDGE_INFO_IMAGE", "")
+    try:
+        extra = json.loads(tags.get("BRIDGE_INFO_IMAGE_URLS") or "[]")
+    except (ValueError, TypeError):
+        extra = []
+    urls = list(dict.fromkeys(url for url in [primary, *(extra if isinstance(extra, list) else [])]
+                              if isinstance(url, str) and url))
+    buffers = {}
     for paragraph in _iter_paragraphs(doc):
-        full_text = "".join(run.text for run in paragraph.runs)
-        if "{BRIDGE_INFO_IMAGE}" not in full_text:
+        if "{BRIDGE_INFO_IMAGE}" not in "".join(run.text for run in paragraph.runs):
             continue
-
-        # Clear all run text first
         for run in paragraph.runs:
             run.text = ""
-
-        if image_buf:
-            run = paragraph.runs[0] if paragraph.runs else paragraph.add_run()
-            if not _add_picture_safely(run, image_buf, Cm(15)):
+        run = paragraph.runs[0] if paragraph.runs else paragraph.add_run()
+        for url in urls:
+            if url not in buffers:
+                buffers[url] = _download_image(url)
+            if buffers[url] and _add_picture_safely(run, buffers[url], Cm(15)):
+                break
+        else:
+            if urls:
                 run.text = "[Η εικόνα δεν είναι διαθέσιμη]"
 
 
@@ -850,8 +845,22 @@ def _replace_google_maps_link(doc, tags: Dict[str, str]) -> None:
         _add_hyperlink(paragraph, url, "Google maps link")
 
 
-def render_docx(template_path: Path, tags: Dict[str, str], out_path: Path) -> None:
+def render_docx(template_path: Path, tags: Dict[str, str], out_path: Path | BinaryIO) -> None:
     sanitized = {k: _sanitize_xml(v) for k, v in tags.items()}
+    unavailable = "Μη διαθέσιμο"
+    for key in ("BRIDGE_INFO_EGSA_X", "BRIDGE_INFO_EGSA_Y"):
+        sanitized[key] = sanitized.get(key) or unavailable
+
+    width = sanitized.get("BRIDGE_INFO_DIASTASEIS_ODOSTRWMATOS_0", "").strip()
+    width = re.sub(r"(?:\s*(?:μέτρα|μέτρο|(?<=\d)m|\bm))+$", "", width, flags=re.IGNORECASE).strip()
+    if width and width[-1].isdigit():
+        width = f"{width} m"
+    sanitized["ROADWAY_WIDTH_DISPLAY"] = width or unavailable
+
+    height = sanitized.get("Z_HEIGHT", "").strip()
+    if re.fullmatch(r"[+−-]?\d+(?:[.,]\d+)?", height):
+        height = f"{height} m"
+    sanitized["Z_HEIGHT_DISPLAY"] = height or unavailable
     doc = Document(str(template_path))
     # Template Greek was stored double-encoded (UTF-8 read as cp1253); repair
     # it before any text matching -- 'Πίνακας 1' and 'Εικόνα 1' used to come out
@@ -867,10 +876,14 @@ def render_docx(template_path: Path, tags: Dict[str, str], out_path: Path) -> No
             instr.text = repaired
     _replace_image_placeholders(doc, sanitized)
     _replace_google_maps_link(doc, sanitized)
+    sanitized["GOOGLE_MAPS_LINK"] = unavailable
     for paragraph in _iter_paragraphs(doc):
         _replace_in_paragraph(paragraph, sanitized)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(out_path))
+    if isinstance(out_path, Path):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(out_path))
+    else:
+        doc.save(out_path)
 
 
 # ---------------------------------------------------------------------------
@@ -904,6 +917,7 @@ def generate_bridge_docx(
     csrftoken: str = "",
     region_code: str = "",
     date_range: tuple[str, str] | None = None,
+    source_influence_lines: list[InfluenceLine] | None = None,
 ) -> Path | None:
     """Generate a single per-bridge .docx report.
 
@@ -922,6 +936,7 @@ def generate_bridge_docx(
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     counter = Counter()
+    from_database = measurement_source() == "db"
 
     # Reset per-bridge API bytes tracker to avoid cumulative counts across bridges
     api_bytes_tracker.reset()
@@ -935,34 +950,26 @@ def generate_bridge_docx(
     if not data:
         print(f"     ! fetch failed for {code_name}")
         return None
+    data = pilot_dated_metadata(code_name, data)
+
+    if source_influence_lines is None:
+        metadata_region = next(iter(data.get("regions", [])), {}).get("region_code", "")
+        source_influence_lines = stage_onedrive_influence_lines(
+            [code_name], out_dir, region_code=region_code or metadata_region,
+        )[code_name]
 
     tags = build_tag_map(data)
     if extra_tags:
         tags.update(extra_tags)
-    # The template prints " m" after the carriageway width, and the API
-    # value often carries its own unit ("7,2 μέτρα"): drop the latter.
-    _width_tag = "BRIDGE_INFO_DIASTASEIS_ODOSTRWMATOS_0"
-    if isinstance(tags.get(_width_tag), str):
-        tags[_width_tag] = re.sub(r"\s*(μέτρα|μέτρο|μ\.?|m\.?)\s*$", "", tags[_width_tag], flags=re.IGNORECASE)
-
     out_path = out_dir / f"{code_name}.docx"
-    # The cover goes to a temporary name; <code>.docx appears only with the
-    # finished chapter (save_docx_atomically below). A run killed or failing
-    # between the two used to leave the cover alone under the final name,
-    # which the next region run reused as a finished chapter.
-    cover_path = out_dir / f".{code_name}.cover.docx"
+    cover = io.BytesIO()
     try:
-        render_docx(template, tags, cover_path)
+        render_docx(template, tags, cover)
     except Exception as exc:
         print(f"     ! render failed ({type(exc).__name__}): {exc}")
         return None
-    print(f"     cover rendered ({cover_path.name})")
 
     safe_name = safe_filename(code_name)
-    graphs_dir = Path("graphs") / safe_name
-    graphs_dir.mkdir(parents=True, exist_ok=True)
-    _clear_previous_run_products(graphs_dir)
-
     all_sensors: list = []
     for region in data.get("regions", []):
         for bridge in region.get("bridges", []):
@@ -986,10 +993,14 @@ def generate_bridge_docx(
     # Fast-skip: bridge has no sensors → save early, no heavy processing
     if not all_sensors:
         print(f"     ! No sensors found for {code_name}, skipping data processing")
-        doc = Document(str(cover_path))
-        cover_path.unlink(missing_ok=True)
+        cover.seek(0)
+        doc = Document(cover)
         _set_doc_font(doc)
-        p = doc.add_paragraph("Η γέφυρα δεν διαθέτει αισθητήρες. Δεν υπάρχουν διαθέσιμα δεδομένα.")
+        doc.add_paragraph("Η γέφυρα δεν διαθέτει αισθητήρες. Δεν υπάρχουν διαθέσιμα δεδομένα.")
+        add_influence_lines_section_to_docx(
+            doc, code_name=code_name, data=data, bridge_number=bridge_number,
+            source_influence_lines=source_influence_lines,
+        )
         add_ellada2_logo(doc)
         report_stamp.stamp(doc, "Pilot")
         save_docx_atomically(doc, out_path)
@@ -999,17 +1010,42 @@ def generate_bridge_docx(
             print(f"     ! Failed to copy to pilot reports dir: {e}")
         return out_path
 
-    # Unified sensor data fetching via REST API (single pass, no duplicates)
-    sensor_result: dict = {}
+    graph_root = REPORT_GRAPH_ROOT.parent / "database" if from_database else REPORT_GRAPH_ROOT
+    bridge_graphs = graph_root / safe_name
+    bridge_graphs.mkdir(parents=True, exist_ok=True)
+    graphs_dir = Path(mkdtemp(prefix="run-", dir=bridge_graphs)) / safe_name
+    graphs_dir.mkdir()
+    database_checks = {}
+    total_mb = None
+    unique_site_ids = sorted({s["site_id"] for s in all_sensors if s.get("site_id")})
     try:
-        if date_range and date_range[0] and date_range[1]:
-            sensor_result = process_all_sensor_data(
-                all_sensors, graphs_dir, date_range[0], date_range[1])
+        bounds = date_range if date_range and all(date_range) else ()
+        if from_database:
+            print("     Measurement source: read-only report database")
+            database = PilotDatabase(data, graphs_dir)
+            with database:
+                sensor_result = process_all_sensor_data(all_sensors, graphs_dir, *bounds)
+                pilot_finish_for_status = bounds[1] if bounds else sensor_result.get("pilot_finish", "")
+                database_checks = database.status_tables(all_sensors, pilot_finish_for_status)
+                usage_start = bounds[0] if bounds else sensor_result.get("pilot_start", "")
+                if usage_start and pilot_finish_for_status and unique_site_ids:
+                    try:
+                        total_mb = get_site_data_consumption(
+                            usage_start, pilot_finish_for_status, unique_site_ids, select=database.reader.select,
+                        )
+                    except Exception as exc:
+                        print(f"     ! MySQL data consumption failed ({type(exc).__name__})")
+                water_sensors = all_sensors
+                if bounds:
+                    water_sensors = [
+                        {**sensor, "Pilot_Date_Start": bounds[0], "Pilot_Date_Finish": bounds[1]}
+                        for sensor in all_sensors
+                    ]
+                generate_wls_charts(water_sensors, graphs_dir, read_samples=database.water_level_samples)
         else:
-            sensor_result = process_all_sensor_data(all_sensors, graphs_dir)
+            sensor_result = process_all_sensor_data(all_sensors, graphs_dir, *bounds)
     except Exception as exc:
         print(f"     ! sensor data processing failed: {exc}")
-        # Nothing was processed: every family counts as a failed fetch.
         sensor_result = {"fetch_failed": {"strain": ["*"], "accel": ["*"]}}
 
     fetch_failed = sensor_result.get("fetch_failed") or {}
@@ -1035,11 +1071,11 @@ def generate_bridge_docx(
                 pilot_start = ps
             if pilot_start and pilot_finish:
                 break
-    strain_14h_values = sensor_result.get("strain_14h", {})
-    hpa_14h_values = sensor_result.get("hpa_14h", {})
+    strain_14h_values = {} if from_database else sensor_result.get("strain_14h", {})
+    hpa_14h_values = {} if from_database else sensor_result.get("hpa_14h", {})
 
-    # WLS raw charts (reuse session if provided, otherwise login)
-    if all_sensors:
+    # WLS raw charts from the API reuse the regional portal session.
+    if not from_database and any(_is_water_level_sensor(sensor) for sensor in all_sensors):
         try:
             wls_session, wls_csrftoken = (session, csrftoken) if session else resensys_login()
             generate_wls_charts(all_sensors, graphs_dir, wls_session, wls_csrftoken)
@@ -1056,9 +1092,15 @@ def generate_bridge_docx(
     print(f"     accel_stats_csv: {accel_stats_csv} (exists={accel_stats_csv.exists()})")
     print(f"     temp_stats_csv: {temp_stats_csv} (exists={temp_stats_csv.exists()})")
 
-    doc = Document(str(cover_path))
-    cover_path.unlink(missing_ok=True)  # in memory now; saved under out_path at the end
+    cover.seek(0)
+    doc = Document(cover)
     _set_doc_font(doc)
+    if from_database:
+        doc.add_paragraph(
+            "Πηγή διαγραμμάτων και μετρήσεων αισθητήρων: βάση δεδομένων Resensys. "
+            "Οι πίνακες κατάστασης δείχνουν την τελευταία διαθέσιμη μέτρηση της τελευταίας "
+            "ημέρας της περιόδου, με ώρα UTC."
+        )
 
     # Πλαίσιο ερμηνείας + Συντελεστές: sections 1 and 2, ahead of the
     # template's «Β. Αναλυτική παρουσίαση αποτελεσμάτων ανά γέφυρα».
@@ -1080,7 +1122,10 @@ def generate_bridge_docx(
     # Pre-fetch all checker results in parallel (avoids sequential API calls)
     # The strain/HPA checks only when their table will not show 14:00 values.
     _skip = tuple(k for k, v in (("strain", strain_14h_values), ("hpa", hpa_14h_values)) if v)
-    checker_results = _run_all_checkers(all_sensors, skip=_skip) if all_sensors else {}
+    if from_database:
+        checker_results = {kind: database_checks.get(kind, {}) for kind in ("battery", "strain", "hpa", "charge", "wls")}
+    else:
+        checker_results = _run_all_checkers(all_sensors, skip=_skip)
 
     for fn, kwargs in [
         (add_deformation_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, stats_csv=stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number, fetch_failed=strain_fetch_failed)),
@@ -1088,7 +1133,7 @@ def generate_bridge_docx(
         (add_acceleration_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, accel_stats_csv=accel_stats_csv, bridge_name=code_name, counter=counter, bridge_number=bridge_number, fetch_failed=accel_fetch_failed, accel_notes=sensor_result.get("accel_notes"))),
         (add_wls_raw_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, sensors=all_sensors, counter=counter, bridge_number=bridge_number)),
         (add_processed_data_section_to_docx, dict(doc=doc, graphs_dir=graphs_dir, counter=counter, bridge_number=bridge_number, strain_fetch_failed=strain_fetch_failed, accel_fetch_failed=accel_fetch_failed)),
-        (add_influence_lines_section_to_docx, dict(doc=doc, code_name=code_name, data=data, counter=counter, bridge_number=bridge_number)),
+        (add_influence_lines_section_to_docx, dict(doc=doc, code_name=code_name, data=data, counter=counter, bridge_number=bridge_number, source_influence_lines=source_influence_lines)),
     ]:
         try:
             fn(**kwargs)
@@ -1098,20 +1143,16 @@ def generate_bridge_docx(
     bridge_display_name = tags.get("BRIDGE_INFO_NAME", code_name)
 
     data_usage_mb = ""
-    if pilot_start and pilot_finish and all_sensors:
-        try:
-            unique_site_ids = list(set(s.get("site_id") for s in all_sensors if s.get("site_id")))
-            if unique_site_ids:
+    if pilot_start and pilot_finish and unique_site_ids:
+        if not from_database:
+            try:
                 total_mb = get_site_data_consumption(pilot_start, pilot_finish, unique_site_ids)
-                if total_mb is not None:
-                    data_usage_mb = f"{total_mb:.4f}"
-                    print(f"     Data consumption (MySQL): {data_usage_mb} MB for sites {unique_site_ids}")
-        except Exception as e:
-            print(f"     ! MySQL data consumption failed: {e}")
-        # No fallback figure. The bytes this run downloaded from the API
-        # used to be printed here as "(est.)": that is the report's own
-        # traffic, not the gateways' cellular consumption.
-        if not data_usage_mb:
+            except Exception as exc:
+                print(f"     ! MySQL data consumption failed ({type(exc).__name__})")
+        if total_mb is not None:
+            data_usage_mb = f"{total_mb:.4f}"
+            print(f"     Data consumption (MySQL): {data_usage_mb} MB for sites {unique_site_ids}")
+        else:
             print("     ! Data consumption not available (MySQL); the report says so")
 
     for fn, kwargs in [
@@ -1141,15 +1182,10 @@ def generate_bridge_docx(
         which = ", ".join(str(m) for m in missing) if missing and "*" not in missing else "sensor data"
         print(f"     [NOT ISSUED] {out_path.name}: data missing ({failed_downloads} failed "
               f"download(s); {which}); report not saved. Run it again later.")
-        try:
-            # An earlier run's chapter would be reused as if it were this one.
-            out_path.unlink(missing_ok=True)
-        except OSError as exc:
-            print(f"     ! could not remove the earlier {out_path.name}: {exc}")
         return None
 
     add_ellada2_logo(doc)
-    version = report_stamp.stamp(doc, "Pilot")
+    version = report_stamp.stamp(doc, "Pilot DB" if from_database else "Pilot")
     try:
         save_docx_atomically(doc, out_path)
     except Exception as exc:  # noqa: BLE001 - a failed save is not a report
@@ -1814,12 +1850,11 @@ def add_processed_data_section_to_docx(
 
     if has_charts:
         p = doc.add_paragraph(
-            "Στα παρακάτω διαγράμματα παρουσιάζονται οι χρονοσειρές των μετρήσεων παραμόρφωσης και η "
-            "αντίστοιχη διόρθωσή τους ως προς την θερμοκρασία. Από τα διαγράμματα έχει αφαιρεθεί η τιμή της "
-            "παραμόρφωσης αναφοράς ε0, η οποία ελήφθη ίση με την τιμή της παραμόρφωσης λίγο πριν την "
-            "έναρξη της δοκιμαστικής φόρτισης. Για την διόρθωση ως προς την θερμοκρασία θεωρήθηκε ως θερμοκρασία αναφοράς, η τιμή Τ0, που ήταν η θερμοκρασία κατά την δοκιμαστική φόρτιση. "
-            "Τα διορθωμένα σήματα έχουν ομαλοποιηθεί με την χρήση του κυλιόμενου μέσου (rolling average). Η σύγκριση των δύο καμπυλών επιτρέπει την αξιολόγηση της "
-            "ποιότητας των αρχικών δεδομένων και αναδεικνύει την επίδραση της θερμοκρασίας και του θορύβου στις καταγραφές των αισθητήρων."
+            "Η αρχική σειρά δείχνει τα ίδια σημεία με την προβολή All Points του web portal για την "
+            "πιλοτική περίοδο. Για τη θερμοκρασιακή διόρθωση, ο συντελεστής Theil–Sen και η μέση "
+            "θερμοκρασία αναφοράς υπολογίζονται από τα ζεύγη μετρήσεων μετά τον έλεγχο ποιότητας. "
+            "Η διόρθωση παρουσιάζεται στην ίδια κλίμακα παραμόρφωσης, όπου υπάρχει αντίστοιχη "
+            "μέτρηση θερμοκρασίας εντός δύο ωρών."
         )
         p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
         ins(p)
@@ -1845,7 +1880,7 @@ def add_processed_data_section_to_docx(
             caption.alignment = WD_ALIGN_PARAGRAPH.CENTER
             figure_num = _next_figure_number(counter, figure_num)
             run = caption.add_run(
-                f"Σχήμα {figure_num}: Καταγραφή παραμόρφωσης με και χωρίς διόρθωση θερμοκρασίας (Αισθητήρας: {sensor_name})"
+                f"Σχήμα {figure_num}: Αρχική καταγραφή παραμόρφωσης και θερμοκρασιακή διόρθωση όπου είναι διαθέσιμη (Αισθητήρας: {sensor_name})"
             )
             run.italic = True
             run.font.size = Pt(10)
@@ -2078,6 +2113,7 @@ def add_influence_lines_section_to_docx(
     data: Dict[str, Any] | None = None,
     counter: Counter | None = None,
     bridge_number: int = 1,
+    source_influence_lines: list[InfluenceLine] | None = None,
 ) -> None:
     """Append section i.3 / 1.3 (Γραμμές επιρροής) at end of document body.
 
@@ -2094,21 +2130,27 @@ def add_influence_lines_section_to_docx(
     run.font.bold = True
     run.font.color.rgb = RGBColor(0, 0, 0)
 
-    if not data:
-        data = fetch_bridge(code_name) if code_name else {}
-
-    influence_lines: Dict[str, Any] = {}
-    for region in data.get("regions", []):
-        for bridge in region.get("bridges", []):
-            il = bridge.get("influence_lines")
-            if isinstance(il, dict) and il:
-                influence_lines = il
-                break
-        if influence_lines:
-            break
+    if source_influence_lines is not None:
+        influence_lines = {
+            index: {"Plot": item.plot, "PlotCaption": item.description, "ReportText": item.caption}
+            for index, item in enumerate(source_influence_lines)
+        }
+    else:
+        data = data or (fetch_bridge(code_name) if code_name else {})
+        influence_lines = {}
+        for region in data.get("regions", []):
+            for bridge in region.get("bridges", []):
+                if code_name and bridge.get("code_name") != code_name:
+                    continue
+                lines = bridge.get("influence_lines")
+                if isinstance(lines, dict):
+                    influence_lines.update(lines)
 
     if not influence_lines:
-        p = doc.add_paragraph("Λόγω ιδιαιτερότητας του στατικού φορέα, κρίθηκε σκόπιμο να μην παρουσιαστούν Γραμμές Επιρροής για αυτή την γέφυρα.")
+        message = ("Δεν υπάρχουν διαθέσιμες γραμμές επιρροής για τη συγκεκριμένη γέφυρα στην πηγή της αναφοράς."
+                   if source_influence_lines is not None else
+                   "Λόγω ιδιαιτερότητας του στατικού φορέα, κρίθηκε σκόπιμο να μην παρουσιαστούν Γραμμές Επιρροής για αυτή την γέφυρα.")
+        doc.add_paragraph(message)
         print(f"  [OK] Added influence lines section (no data)")
         return
 
@@ -2137,7 +2179,9 @@ def add_influence_lines_section_to_docx(
                 run.font.size = Pt(10)
                 run.font.name = "Arial"
 
-        image_buf = _download_image(plot_url) if plot_url else None
+        if plot_url is None:
+            continue
+        image_buf = str(plot_url) if isinstance(plot_url, Path) else (_download_image(plot_url) if plot_url else None)
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         if not (image_buf and _add_picture_safely(p.add_run(), image_buf, Inches(5.5))):
@@ -2146,7 +2190,7 @@ def add_influence_lines_section_to_docx(
         if report_text:
             figure_num = _next_figure_number(counter, figure_num)
             caption_text = re.sub(
-                r"Σχήμα\s+Χ",
+                r"Σχήμα\s+[ΧX]",
                 f"Σχήμα {figure_num}",
                 report_text,
                 count=1,
@@ -2767,7 +2811,7 @@ def add_charge_section_to_docx(
     from datetime import datetime
 
     # Filter for gateway sensors (GW sensors)
-    gateway_sensors = [s for s in sensors if (s.get("type") or "").lower() in ["gateway", "gateaway", "gw", "snmx"]] if sensors else []
+    gateway_sensors = [s for s in sensors if is_gateway(s)] if sensors else []
     
     if not gateway_sensors:
         print(f"     ! No gateway sensors found, skipping charge section")
@@ -3071,7 +3115,9 @@ def cli_main() -> None:
     rms.add_argument("--rms-min-amplitude", type=float, metavar="MG", help="smallest peak kept (default 5 mg; 0 disables)")
     rms.add_argument("--rms-max-duration", type=float, metavar="SEC", help="longest event kept (default 60 s; 0 disables)")
     rms.add_argument("--rms-candidates", type=int, metavar="N", help="over-detection cap (default 60)")
+    add_source_argument(ap)
     args = ap.parse_args()
+    os.environ["PILOT_MEASUREMENT_SOURCE"] = args.measurement_source
     _apply_rms_args(args)
 
 
@@ -3231,6 +3277,7 @@ def generate_report(
 
     # Step 1: render and save one .docx per bridge using generate_bridge_docx,
     # one at a time (see the docstring).
+    source_lines = stage_onedrive_influence_lines(code_names, out_dir)
     results: dict[int, Path] = {}
 
     def _one_bridge(job):
@@ -3242,6 +3289,7 @@ def generate_report(
             out_dir=out_dir,
             extra_tags=global_tags,
             bridge_number=idx,
+            source_influence_lines=source_lines[code_name],
         )
         if bp:
             results[idx] = Path(bp)
@@ -3301,7 +3349,9 @@ def main() -> None:
     ap.add_argument("--region", default="", help="Region name ({REGION_NAME}).")
     ap.add_argument("--start-date", default="", help="Start date ({START_DATE}).")
     ap.add_argument("--end-date", default="", help="End date ({END_DATE}).")
+    add_source_argument(ap)
     args = ap.parse_args()
+    os.environ["PILOT_MEASUREMENT_SOURCE"] = args.measurement_source
 
     complete = generate_report(
         bridges_txt=args.bridges,

@@ -77,6 +77,13 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # ever correct on a machine set to Athens time.
 SITE_TZ_NAME = "Europe/Athens"
 
+def _pilot_database():
+    # This shared fetcher is also used in engines without pilot support.
+    import sys
+    pilot = sys.modules.get("pilot_measurements")
+    return pilot.active_database() if pilot is not None else None
+
+
 API_KEY = ""
 API_V3_URL = ""
 # The header the key is sent in. X-API-Key on both Greek servers; settable
@@ -370,6 +377,15 @@ def _safe_token(text: str) -> str:
     return re.sub(r"[^\w\-.]", "_", str(text).strip()) or "unknown"
 
 
+def _cache_directory() -> Path:
+    database = _pilot_database()
+    if database is not None:
+        return database.cache_directory
+    import hashlib
+    endpoint = hashlib.sha256(API_V3_URL.rstrip("/").encode()).hexdigest()[:16]
+    return Path(DATA_CACHE_DIR) / f"api-{endpoint}"
+
+
 def cache_path(sensor_name: str | None, sid: str, did: str, df_code: str,
                block_start: int, block_end: int) -> Path | None:
     """<sensor>_<YYYYMMDD>-<YYYYMMDD>_<component>.npz, or None if the cache is
@@ -381,7 +397,10 @@ def cache_path(sensor_name: str | None, sid: str, did: str, df_code: str,
     component = _safe_token(COMPONENT_FOR_DF.get(str(df_code), f"DF{df_code}"))
     d0 = datetime.fromtimestamp(block_start, tz=timezone.utc).strftime("%Y%m%d")
     d1 = datetime.fromtimestamp(block_end - 1, tz=timezone.utc).strftime("%Y%m%d")
-    return Path(DATA_CACHE_DIR) / f"{sensor}_{d0}-{d1}_{component}.npz"
+    database = _pilot_database()
+    if database is not None:
+        sensor = f"{sensor}.source-{_safe_token(sid)}-{_safe_token(did)}"
+    return _cache_directory() / f"{sensor}_{d0}-{d1}_{component}.npz"
 
 
 def block_site(sid: str, did: str, sensor_name: str | None, block_start: int,
@@ -682,6 +701,16 @@ def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df
     }
     if downsample:
         payload["Sample_int"] = downsample
+    database = _pilot_database()
+    if database is not None:
+        _raise_if_cancelled()
+        try:
+            rows, field = _rows_from_response(database.acquire(payload))
+        except RuntimeError as error:
+            print(f"      ! {error}")
+            return [], "", True
+        return rows, field, False
+
     known_field = _FIELD_BY_DF.get(str(df_code), "")
     use_binary = BINARY_TRANSFER and bool(known_field)
     if use_binary:
@@ -866,14 +895,17 @@ def fetch_data_v3(
     trimmed to the requested window, with the server's own value field name
     in df.attrs["value_field"]; None when there is no data.
     """
-    if not API_KEY or not API_V3_URL:
+    database = _pilot_database()
+    if database is None and (not API_KEY or not API_V3_URL):
         print("      ! Resensys API key / root not configured; cannot fetch data")
         _note_fetch_failures(1)
         return None
 
     _raise_if_cancelled()
     start_unix, end_unix = to_unix(start_time), to_unix(end_time)
-    memo_key = (sid, did, str(df_code), int(start_unix), int(end_unix))
+    memo_key = (API_V3_URL, sid, did, str(df_code), int(start_unix), int(end_unix))
+    if database is not None:
+        memo_key = (str(database.cache_directory), *memo_key)
     memo = _memo_get(memo_key)
     if memo is not None:
         return memo
@@ -899,7 +931,7 @@ def fetch_data_v3(
         pending.append((i, b0, b1, path, site))
 
     failed_blocks = 0
-    if pending and SIMPLE_FETCHER:
+    if pending and SIMPLE_FETCHER and database is None:
         # Resensys's chunked, paced fetcher, one block after another; a
         # block it cannot get after its ten attempts is left uncached and
         # counted, exactly like a failed block of the normal path.
@@ -921,10 +953,10 @@ def fetch_data_v3(
                 _write_block(path, rows, field)
         pending = []
     if pending:
-        session = _get_session()
-        urls = [f"{root}/data_acquire" for root in _candidate_api_roots()]
-        headers = {API_KEY_HEADER: API_KEY, "Content-Type": "application/json"}
-        workers = max(1, min(len(pending), api_rate_limiter.MAX_CONCURRENT_REQUESTS))
+        session = _get_session() if database is None else None
+        urls = [f"{root}/data_acquire" for root in _candidate_api_roots()] if database is None else []
+        headers = {API_KEY_HEADER: API_KEY, "Content-Type": "application/json"} if database is None else {}
+        workers = 1 if database is not None else max(1, min(len(pending), api_rate_limiter.MAX_CONCURRENT_REQUESTS))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="block") as pool:
             futures = {
                 pool.submit(_fetch_block_guarded, session, urls, headers, site, did, str(df_code),
@@ -1071,11 +1103,15 @@ def cached_paths(sensor_name: str, df_code: str) -> list[Path]:
     nothing has ever been cached for this sensor+DF."""
     if not DATA_CACHE_ENABLED:
         return []
-    cache_dir = Path(DATA_CACHE_DIR)
+    cache_dir = _cache_directory()
     if not cache_dir.is_dir():
         return []
     sensor = _safe_token(sensor_name or "")
     component = _safe_token(COMPONENT_FOR_DF.get(str(df_code), f"DF{df_code}"))
+    if _pilot_database() is not None:
+        direct = cache_dir.glob(f"{sensor}.source-*_*_{component}.npz")
+        mapped = cache_dir.glob(f"{sensor}.site*.source-*_*_{component}.npz")
+        return sorted(set(direct) | set(mapped))
     return sorted(cache_dir.glob(f"{sensor}_*_{component}.npz"))
 
 
