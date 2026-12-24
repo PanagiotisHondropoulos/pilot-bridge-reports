@@ -106,6 +106,26 @@ def label(generator: str, project_dir: Path | str = PROJECT_DIR) -> str:
     return f"{app} · {code}" if app.startswith("SmartBridges") else f"{code} · {app}"
 
 
+_CORE_NS = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+
+
+def _set_version(props, version: str) -> None:
+    """Write cp:version in the core-properties namespace, whatever python-docx
+    would do. Importing docxcompose (the Pilot region report does) points
+    python-docx's «cp» prefix at the CUSTOM-properties namespace, so
+    `props.version = ...` then wrote <cp:version> in a namespace core.xml does
+    not allow, and Word called the whole document corrupted («unreadable
+    content»; every assembled Pilot report from 08/12 to 23/12/2026). Any
+    version element left in a wrong namespace is removed."""
+    root = props._element
+    for child in list(root):
+        if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] == "version":
+            root.remove(child)
+    element = root.makeelement(f"{{{_CORE_NS}}}version", {})
+    element.text = version
+    root.append(element)
+
+
 def stamp(document, generator: str, project_dir: Path | str = PROJECT_DIR) -> str:
     """Write the stamp into a python-docx Document (or docxcompose's
     composer.doc) just before it is saved. Returns the text, for the log.
@@ -120,7 +140,7 @@ def stamp(document, generator: str, project_dir: Path | str = PROJECT_DIR) -> st
         version = text[:255]
         utc = datetime.now(timezone.utc).replace(tzinfo=None)
         props = document.core_properties
-        props.version = version
+        _set_version(props, version)
         props.comments = comments
         props.created = utc
         props.modified = utc
