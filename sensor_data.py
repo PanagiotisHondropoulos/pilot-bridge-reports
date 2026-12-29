@@ -496,11 +496,25 @@ def _create_strain_comp_chart(comp_resp, eps_mech, out_path):
         return None
     raw = pd.DataFrame(series_list[0], columns=["ts", "y_raw"])
     cmp = pd.DataFrame(series_list[1], columns=["ts", "y_cmp"])
-    raw["ts"] = pd.to_datetime(raw["ts"], errors="coerce", utc=True)
-    cmp["ts"] = pd.to_datetime(cmp["ts"], errors="coerce", utc=True)
+    raw["ts"] = pd.to_datetime(raw["ts"], errors="coerce", format="ISO8601", utc=True)
+    cmp["ts"] = pd.to_datetime(cmp["ts"], errors="coerce", format="ISO8601", utc=True)
     raw["y_raw"] = pd.to_numeric(raw["y_raw"], errors="coerce")
     cmp["y_cmp"] = pd.to_numeric(cmp["y_cmp"], errors="coerce")
-    df = raw.merge(cmp, on="ts", how="inner").dropna().sort_values("ts")
+    # The two series are the same samples in the same order (built together
+    # by the compensation), so they are paired by position. Joining them on
+    # the timestamp multiplied the rows whenever timestamps repeated: with
+    # every timestamp unreadable (NaT) it asked for n x n rows («Unable to
+    # allocate 934 GiB», ΚΡ_010 and ΔΕ_027 on 16/12/2026) and the gauge had no
+    # compensated chart.
+    if len(raw) == len(cmp):
+        df = raw.assign(y_cmp=cmp["y_cmp"].to_numpy())
+        df["_mech"] = np.asarray(eps_mech, dtype=float)[:len(df)] if len(eps_mech) >= len(df) else np.nan
+        df = df.dropna().sort_values("ts")
+        eps_mech = df.pop("_mech").to_numpy()
+    else:
+        raw = raw.dropna(subset=["ts"]).drop_duplicates("ts")
+        cmp = cmp.dropna(subset=["ts"]).drop_duplicates("ts")
+        df = raw.merge(cmp, on="ts", how="inner").dropna().sort_values("ts")
     eps_mech = np.asarray(eps_mech, dtype=float)
     if len(eps_mech) != len(df):
         eps_mech = eps_mech[:len(df)]
@@ -614,7 +628,9 @@ from rms_event_detection import detect_events
 ACCEL_SETTLING_HOURS = 48
 # |reading| at or beyond this is the sensor's range limit (about ±2 g), i.e.
 # a clipped spike rather than a measured acceleration.
-ACCEL_SATURATION_MG = 1950.0
+# 1900 since 24/12/2026 (the user's decision): at 1950 the clipped spikes of
+# ±1937 and ±1945 mg stayed in and gave ranges of about 3900 mg in the tables.
+ACCEL_SATURATION_MG = 1900.0
 # An axis whose readings vary less than this over the whole period is stuck
 # or inactive: it is reported as having no valid signal instead of plotted.
 ACCEL_FLAT_STD_MG = 0.05
@@ -675,6 +691,47 @@ def _top_peak_windows(df: pd.DataFrame, n: int = 5, half_window: int = 500):
 # Main processing functions
 # ---------------------------------------------------------------------------
 
+def _series_fingerprint(df, min_points: int = 50):
+    """One hash per UTC day of a series (timestamps and values, row for
+    row); None for a series too short to judge.
+
+    The Resensys server answers some pairs of device IDs with one and the
+    same strain series (found 25/12/2026: ΑΤΤ_007 SG-01/SG-09, ΑΤΤ_047
+    SG-05/SG-06, ΑΤΤ_050 SG-08/SG-09, ΔΕ_023 SG-02/SG-05 and SG-04/SG-06).
+    Two gauges cannot measure identically, so one of the two rows shows the
+    other gauge's data. Per day, because the two copies are not always
+    identical to the last row: on ΔΕ_023, 65 rows of one day out of 617 000
+    differ.
+    """
+    if df is None or len(df) < min_points:
+        return None
+    import hashlib
+    ts = np.ascontiguousarray(df["ts_sec"].to_numpy(dtype="float64"))
+    val = np.ascontiguousarray(df["value"].to_numpy(dtype="float64"))
+    days = np.floor(ts / 86400.0).astype("int64")
+    cuts = np.flatnonzero(np.diff(days)) + 1
+    out = {}
+    for lo, hi in zip(np.r_[0, cuts], np.r_[cuts, len(ts)]):
+        h = hashlib.sha1(ts[lo:hi].tobytes())
+        h.update(val[lo:hi].tobytes())
+        out[int(days[lo])] = h.hexdigest()
+    return out
+
+
+#: Two series are one and the same when this share of their days is identical
+#: row for row (and at least _SAME_SERIES_MIN_DAYS days are).
+_SAME_SERIES_SHARE = 0.9
+_SAME_SERIES_MIN_DAYS = 2
+
+
+def _same_series(fp_a, fp_b) -> bool:
+    if not fp_a or not fp_b:
+        return False
+    days = set(fp_a) | set(fp_b)
+    same = sum(1 for d in days if d in fp_a and fp_a[d] == fp_b.get(d))
+    return same >= _SAME_SERIES_MIN_DAYS and same >= _SAME_SERIES_SHARE * len(days)
+
+
 def process_strain_data(
     sensors: list[dict],
     graphs_dir: Path,
@@ -713,6 +770,10 @@ def process_strain_data(
     temp_rows = []
     near_14h = {}
     graphs_dir.mkdir(parents=True, exist_ok=True)
+    # Raw strain series already seen on this bridge: the gauge that keeps
+    # each, its day hashes, and whether it has a temperature series of its
+    # own (see _series_fingerprint).
+    seen_series: list = []
 
     for sensor in strain_sensors:
         did = sensor.get("device_id", "")
@@ -765,6 +826,35 @@ def process_strain_data(
         s_df["ts_sec"] = pd.to_numeric(s_df["ts_sec"], errors="coerce")
         s_df["value"] = pd.to_numeric(s_df["value"], errors="coerce")
         s_df = s_df.dropna().sort_values("ts_sec")
+
+        # --- Same series as another gauge of this bridge: keep one of the
+        # two. The gauge without a temperature series of its own is taken
+        # for the copy; with nothing to tell them apart, the later one is.
+        # The gauge left out is treated as a gauge without data: nothing
+        # is written about it in the report.
+        fp = _series_fingerprint(s_df)
+        if fp is not None:
+            has_temp = bool(_extract_xy(temp_resp, time_key="Time")) if temp_resp is not None else False
+            first = next((g for g in seen_series if _same_series(g["fp"], fp)), None)
+            if first is None:
+                seen_series.append({"name": name, "has_temp": has_temp, "fp": fp})
+            elif has_temp and not first["has_temp"]:
+                other = first["name"]
+                print(f"    ! {other}: same strain series as {name} and no temperature of its own; "
+                      f"{other} left out as a gauge without data")
+                strain_rows[:] = [r for r in strain_rows if r["Αισθητήρας"] != other]
+                temp_rows[:] = [r for r in temp_rows if r["Αισθητήρας"] != other]
+                near_14h.pop(other, None)
+                for suffix in ("_strain.png", "_temperature.png", "_strain_comp.png"):
+                    try:
+                        (graphs_dir / f"{other}{suffix}").unlink()
+                    except OSError:
+                        pass
+                first.update(name=name, has_temp=has_temp, fp=fp)
+            else:
+                print(f"    ! {name}: same strain series as {first['name']} ({len(s_df)} rows); "
+                      f"{name} left out as a gauge without data")
+                continue
 
         # --- Clean strain: its own step, before anything is computed from
         # it (raw chart, table statistics, thermal compensation, 14:00

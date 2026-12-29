@@ -310,7 +310,9 @@ def _check_failure_text(result: dict) -> str:
     if low.startswith("invalid response"):
         return "Ο διακομιστής δεν έδωσε έγκυρη απάντηση· ο έλεγχος δεν ολοκληρώθηκε"
     if (result or {}).get("status_code") or low.startswith("http"):
-        return "Σφάλμα του διακομιστή κατά τον έλεγχο· η κατάσταση δεν είναι διαθέσιμη"
+        # Mostly the battery check answering HTTP 503 after every retry
+        # (16/12/2026: 122 rows). Neutral words, the user's choice of 24/12.
+        return "Μη διαθέσιμη κατά τη σύνταξη της αναφοράς"
     return "Ο έλεγχος δεν ολοκληρώθηκε· η κατάσταση δεν είναι διαθέσιμη"
 
 
@@ -330,6 +332,13 @@ def _format_measurement_time(value) -> str:
 
 
 _TOP_STRAIN_SENSORS = 4
+# A gauge whose readings span more than this over the period is not chosen
+# for the charts in the main text: such a span is a fault of the gauge or of
+# its record, not the response of a bridge in service (16/12/2026: 75 005 με
+# on ΘΕΣ_015, 57 239 με on ΑΤΤ_009), and "the four with the largest
+# variation" picked exactly those. Its table row is unchanged. The user's
+# decision of 24/12/2026.
+_STRAIN_CHART_MAX_RANGE = 2000.0
 
 
 def _strain_selection(stats_csv) -> tuple[set, int]:
@@ -348,7 +357,14 @@ def _strain_selection(stats_csv) -> tuple[set, int]:
             return set(), len(df)
 
         df["_variation"] = (df[max_col].astype(float) - df[min_col].astype(float)).abs()
-        top = df.sort_values("_variation", ascending=False).head(_TOP_STRAIN_SENSORS)
+        plausible = df[df["_variation"] <= _STRAIN_CHART_MAX_RANGE]
+        if len(plausible) < len(df):
+            print(f"  strain charts: {len(df) - len(plausible)} gauge(s) with a span above "
+                  f"{_STRAIN_CHART_MAX_RANGE:.0f} με left out of the selection")
+        # With no gauge under the limit the old choice stands, so the section
+        # still has its charts.
+        ranked = plausible if not plausible.empty else df
+        top = ranked.sort_values("_variation", ascending=False).head(_TOP_STRAIN_SENSORS)
         return set(top["Αισθητήρας"].str.replace("_strain", "", regex=False)), len(df)
     except Exception as exc:
         print(f"  ! top sensor selection failed: {exc}")
@@ -1155,7 +1171,13 @@ def generate_bridge_docx(
             unique_site_ids = list(set(s.get("site_id") for s in all_sensors if s.get("site_id")))
             if unique_site_ids:
                 total_mb = get_site_data_consumption(pilot_start, pilot_finish, unique_site_ids)
-                if total_mb is not None:
+                # A total of zero is a consumption table without rows for
+                # the period (ΔΕ_006, site 49-09, summer 2025), not a site
+                # that used no data: the report says «δεν ήταν διαθέσιμη»
+                # and not «0.0000 MB».
+                if total_mb is not None and total_mb <= 0:
+                    print(f"     ! MySQL has no consumption rows for sites {unique_site_ids} in the period")
+                elif total_mb is not None:
                     data_usage_mb = f"{total_mb:.4f}"
                     print(f"     Data consumption (MySQL): {data_usage_mb} MB for sites {unique_site_ids}")
         except Exception as e:
@@ -2342,7 +2364,13 @@ def add_battery_section_to_docx(
     sect_pr = body.find(qn('w:sectPr'))
     if sect_pr is not None:
         sect_pr.addprevious(table._tbl)
-    doc.add_paragraph()
+    # The check reads the battery as it is today, not as it was in the period.
+    note = doc.add_paragraph()
+    note.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    note_run = note.add_run("Οι τιμές του πίνακα αφορούν την ημερομηνία σύνταξης της αναφοράς "
+                            "και όχι την περίοδο της Πιλοτικής Λειτουργίας.")
+    note_run.italic = True
+    note_run.font.size = Pt(10)
 
     _fix_all_table_columns(table)
     
@@ -2555,19 +2583,25 @@ def add_strain_section_to_docx(
                     latest_time = v14.get("timestamp", "")
                     # As for the accelerometers: a sample, not an assessment
                     # (it used to say «Καλή», even with no value: ΗΠΕ_001_ΑΡΑ SG-03).
-                    status = "N/A"
+                    # User's decision of 24/12/2026: the status says whether the
+                    # sensor has a measurement on the last day («Καλή») or not
+                    # («—»). It is a check that a measurement exists, nothing
+                    # more. The rows said «N/A … δεν έγινε αξιολόγηση
+                    # ποιότητας» from 08/12/2026 until then.
                     if str(strain_value).strip() in ("", "nan", "None"):
+                        status = "—"
                         comments = "Δεν υπάρχει τιμή κοντά στις 14:00 της τελευταίας ημέρας"
                     else:
+                        status = "Καλή"
                         # The value is the cleaned strain, not the compensated
                         # series (sensor_data: s_df, not comp_resp).
-                        comments = ("Ιστορική μέτρηση κοντά στις 14:00 (χωρίς αντιστάθμιση θερμοκρασίας)· "
-                                    "δεν έγινε αξιολόγηση ποιότητας")
+                        comments = ("Μέτρηση κοντά στις 14:00 της τελευταίας ημέρας "
+                                    "(χωρίς αντιστάθμιση θερμοκρασίας)")
                 elif use_14h:
                     # Values come from the fetched series and this sensor has none:
                     # say whether its fetch failed or the series is simply empty.
                     strain_value = ""
-                    status = "N/A"
+                    status = "—"
                     latest_time = ""
                     if sensor_name in (fetch_failed or []):
                         comments = "Η λήψη δεδομένων από τον διακομιστή απέτυχε"
@@ -2723,16 +2757,19 @@ def add_hpa_section_to_docx(
                     # Nothing assessed this value: it is the raw sample nearest
                     # 14:00. It used to be labelled «Καλή» regardless, even when
                     # empty (Globiled's fix of 03/11/2026, ported 08/12/2026).
-                    status = "N/A"
+                    # «Καλή» = a measurement exists on the last day, «—» = none
+                    # (user's decision of 24/12/2026; see the strain table).
                     if str(hpa_value).strip() in ("", "nan", "None"):
+                        status = "—"
                         comments = "Δεν υπάρχει τιμή κοντά στις 14:00 της τελευταίας ημέρας"
                     else:
-                        comments = "Ιστορική μέτρηση κοντά στις 14:00 (raw)· δεν έγινε αξιολόγηση ποιότητας"
+                        status = "Καλή"
+                        comments = "Μέτρηση κοντά στις 14:00 της τελευταίας ημέρας"
                 elif use_14h:
                     # Values come from the fetched series and this sensor has none:
                     # say whether its fetch failed or the series is simply empty.
                     hpa_value = ""
-                    status = "N/A"
+                    status = "—"
                     latest_time = ""
                     if sensor_name in (fetch_failed or []):
                         comments = "Η λήψη δεδομένων από τον διακομιστή απέτυχε"

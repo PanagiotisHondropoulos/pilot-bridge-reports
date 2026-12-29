@@ -401,12 +401,26 @@ def _plot_raw_vs_comp(
     raw = pd.DataFrame(series_list[0], columns=["ts", "y_raw"])
     cmp = pd.DataFrame(series_list[1], columns=["ts", "y_cmp"])
 
-    raw["ts"] = pd.to_datetime(raw["ts"], errors="coerce", utc=True)
-    cmp["ts"] = pd.to_datetime(cmp["ts"], errors="coerce", utc=True)
+    raw["ts"] = pd.to_datetime(raw["ts"], errors="coerce", format="ISO8601", utc=True)
+    cmp["ts"] = pd.to_datetime(cmp["ts"], errors="coerce", format="ISO8601", utc=True)
     raw["y_raw"] = pd.to_numeric(raw["y_raw"], errors="coerce")
     cmp["y_cmp"] = pd.to_numeric(cmp["y_cmp"], errors="coerce")
 
-    df = raw.merge(cmp, on="ts", how="inner").dropna().sort_values("ts")
+    # The two series are the same samples in the same order (built together
+    # by the compensation), so they are paired by position. Joining them on
+    # the timestamp multiplied the rows whenever timestamps repeated: with
+    # every timestamp unreadable (NaT) it asked for n x n rows («Unable to
+    # allocate 934 GiB», ΚΡ_010 and ΔΕ_027 on 16/12/2026) and the gauge had no
+    # compensated chart.
+    if len(raw) == len(cmp):
+        df = raw.assign(y_cmp=cmp["y_cmp"].to_numpy())
+        df["_mech"] = np.asarray(eps_mech, dtype=float)[:len(df)] if len(eps_mech) >= len(df) else np.nan
+        df = df.dropna().sort_values("ts")
+        eps_mech = df.pop("_mech").to_numpy()
+    else:
+        raw = raw.dropna(subset=["ts"]).drop_duplicates("ts")
+        cmp = cmp.dropna(subset=["ts"]).drop_duplicates("ts")
+        df = raw.merge(cmp, on="ts", how="inner").dropna().sort_values("ts")
 
     eps_mech = np.asarray(eps_mech, dtype=float)
     if len(eps_mech) != len(df):

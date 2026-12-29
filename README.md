@@ -383,12 +383,16 @@ python run_region.py ΚΜΑ --dry-run            :: the plan for every bridge; n
   redone later. The strain and HPA checks are not run when their table shows 14:00 values,
   so a failure in a check whose answer is not used cannot withhold the report.
   Tests: `test_status_checker.py`.
-- **A 14:00 value is not a verdict.** In a past period the strain and acceleration tables
-  take the sample nearest 14:00 of the last day; nothing assesses it. Those rows used to say
-  «Καλή», even with no value. They now say «N/A» and «Ιστορική μέτρηση κοντά στις 14:00 …·
-  δεν έγινε αξιολόγηση ποιότητας» (strain: «χωρίς αντιστάθμιση θερμοκρασίας», since the value
-  is the cleaned series, not the compensated one), or «Δεν υπάρχει τιμή κοντά στις 14:00 της τελευταίας
-  ημέρας» when there is none (Globiled's wording of 03/11/2026, 08/12/2026).
+- **A 14:00 value shows that the sensor was measuring, nothing more.** In a past period the
+  strain and acceleration tables take the sample nearest 14:00 of the last day. Since
+  24/12/2026 (the user's decision) the status is «Καλή» when there is such a value, with
+  «Μέτρηση κοντά στις 14:00 της τελευταίας ημέρας» (strain: «χωρίς αντιστάθμιση
+  θερμοκρασίας», since the value is the cleaned series, not the compensated one), and «—» with
+  «Δεν υπάρχει τιμή κοντά στις 14:00 της τελευταίας ημέρας» when there is none. From 08/12 to
+  24/12/2026 these rows said «N/A … δεν έγινε αξιολόγηση ποιότητας».
+- **The battery table is today's battery.** The check reads the current state, so a sentence
+  under the table says the values are those of the day the report was written. A check the
+  server did not answer (mostly HTTP 503) reads «Μη διαθέσιμη κατά τη σύνταξη της αναφοράς».
 - **The last column of the summary tables is "Διακύμανση (μέγ. − ελάχ.)"**: maximum minus
   minimum over the whole period, which is what it always held under the former name
   "Ημερήσια διακύμανση".
@@ -396,10 +400,20 @@ python run_region.py ΚΜΑ --dry-run            :: the plan for every bridge; n
   `|max − min|` in με over the period (`main._strain_selection`), not the four
   with the largest absolute reading, which ranked the gauges by their zero offset. The text
   states how many sensors have data ("από τους Χ αισθητήρες παρουσιάζονται ενδεικτικά οι
-  τέσσερις με τη μεγαλύτερη διακύμανση").
+  τέσσερις με τη μεγαλύτερη διακύμανση"). A gauge whose span exceeds 2000 με
+  (`_STRAIN_CHART_MAX_RANGE`) is not chosen, since such a span is a fault of the gauge, not
+  the bridge's response; its table row is unchanged (24/12/2026).
+- **Two gauges with one and the same strain series: only one is reported**
+  (`sensor_data._series_fingerprint`, 25/12/2026). The Resensys server answers some pairs of
+  device IDs with identical rows (ΑΤΤ_007, ΑΤΤ_047, ΑΤΤ_050, ΔΕ_023). The gauge without a
+  temperature series of its own is taken for the copy, otherwise the later one; it is treated
+  as a gauge without data, the log names it, and the report says nothing about it. Which of
+  the two really owns the data is not known until the server is corrected.
+- **The compensated-strain chart pairs its two series by position**, not by timestamp: a join
+  on timestamps that could not be read asked for n × n rows («Unable to allocate 934 GiB»).
 - **Acceleration is cleaned before statistics, charts and events** (`sensor_data._clean_accel`;
   constants `ACCEL_SETTLING_HOURS`, `ACCEL_SATURATION_MG`, `ACCEL_FLAT_STD_MG`): the first 48 h
-  after the installation date are set aside, readings at the sensor's range limit (±1950 mg)
+  after the installation date are set aside, readings at the sensor's range limit (±1900 mg; 1950 until 24/12/2026)
   are dropped, and an axis whose reading does not vary is left out with a note under the table.
 - **Acceleration events are only what the RMS detection finds.** The fallbacks that cut windows
   by sample count are no longer used; when no event clears the threshold the report says so.

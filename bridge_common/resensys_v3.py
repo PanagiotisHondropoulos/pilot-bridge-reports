@@ -40,6 +40,7 @@ import json
 import os
 import random
 import re
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -225,7 +226,32 @@ def _interruptible_sleep(seconds: float, step: float = 0.25) -> None:
 # path belong to the project, one folder up.
 _HERE = Path(__file__).resolve().parent
 PROJECT_DIR = _HERE.parent if _HERE.name == "bridge_common" else _HERE
-DATA_CACHE_DIR = (os.getenv("DATA_CACHE_DIR") or "").strip() or str(PROJECT_DIR / "output" / "cache")
+
+
+def _default_cache_dir() -> Path:
+    """The block cache used when DATA_CACHE_DIR is not set.
+
+    The Bimonthly project's output/cache when that project sits beside this
+    one, as in the "75 Software" tree, so a command-line run of Pilot reads
+    and writes the cache the GUI and Bimonthly use; before 25/12/2026 Pilot
+    kept its own output/cache and downloaded again what the shared one held
+    (2942 blocks, every one a duplicate). Bimonthly itself, and a project
+    cloned alone, get their own output/cache as before. Never inside a
+    frozen bundle, whose folders are deleted on exit: there the GUI sets
+    the cache."""
+    own = PROJECT_DIR / "output" / "cache"
+    if getattr(sys, "frozen", False):
+        return own
+    shared = PROJECT_DIR.parent / "TQR" / "bimonthly-bridge-reports-main"
+    try:
+        if (shared / "main.py").is_file():
+            return shared / "output" / "cache"
+    except OSError:
+        pass
+    return own
+
+
+DATA_CACHE_DIR = (os.getenv("DATA_CACHE_DIR") or "").strip() or str(_default_cache_dir())
 DATA_CACHE_ENABLED = os.getenv("DATA_CACHE", "1").strip().lower() not in ("0", "false", "off", "no")
 # Separate from DATA_CACHE_ENABLED (which governs writing -- and, since
 # cache_path() returns None when it's off, reading too): this toggle alone
@@ -649,9 +675,60 @@ def _explain_4xx(status: int) -> str:
     return "the request was refused"
 
 
+#: A grid block whose request times out is asked for again in pieces of this
+#: length. The server answers a day of high-rate acceleration in seconds and
+#: cannot answer twelve days of it within READ_TIMEOUT_SECONDS (ΔΕ_006 and
+#: ΚΡ_001, 16-25/12/2026: every 12-day request timed out, every one-day and
+#: three-day request for the same span answered).
+SPLIT_PIECE_SECONDS = 86400
+#: Read timeouts on a whole block before it is split.
+SPLIT_AFTER_TIMEOUTS = 2
+
+_split_state = threading.local()
+
+
+def _fetch_block_in_pieces(session, urls, headers, sid, did, df_code, b0, b1, downsample,
+                           max_attempts, base_sleep, window=None) -> tuple[list, str, bool, bool]:
+    """The block [b0, b1] as consecutive SPLIT_PIECE_SECONDS requests, joined.
+    Returns (rows, field, failed, whole). One piece that fails fails the block.
+
+    `window` = (start, end) of what the caller asked for: pieces of the grid
+    block that lie wholly outside it are not requested, and `whole` is then
+    False so that the block is not cached as if it were complete. The first
+    and last grid block reach up to twelve days outside the window, and the
+    one hour the server cannot answer may be out there (ΔΕ_006: 19/07/2025
+    07:00-08:00 UTC, two days before its Pilot period)."""
+    rows: list = []
+    prev: list = []
+    field = ""
+    whole = True
+    start = b0
+    while start < b1:
+        _raise_if_cancelled()
+        end = min(start + SPLIT_PIECE_SECONDS, b1)
+        if window is not None and (end <= window[0] or start >= window[1]):
+            whole = False
+            start = end
+            continue
+        part, part_field, failed = _fetch_block(session, urls, headers, sid, did, df_code,
+                                                start, end, downsample, max_attempts, base_sleep)
+        if failed:
+            return [], "", True, False
+        field = field or part_field
+        if rows:
+            # the row on a piece boundary comes with both pieces
+            last = max(r[0] for r in rows[-len(prev):]) if prev else rows[-1][0]
+            part = [r for r in part if r[0] > last]
+        rows.extend(part)
+        prev = part or prev
+        start = end
+    return rows, field, False, whole
+
+
 def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df_code: str,
                  block_start: int, block_end: int, downsample: str | None,
-                 max_attempts: int, base_sleep: float) -> tuple[list, str, bool]:
+                 max_attempts: int, base_sleep: float,
+                 split_on_timeouts: int = 0) -> tuple[list, str, bool]:
     """POST one grid block with retries, trying each of `urls` in turn --
     the primary API root first, then any configured alternate (see
     ALT_API_ROOTS/configure) -- when the one before it never produced a
@@ -671,7 +748,16 @@ def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df
     retries exhausted, or a client error. A client error is not "no data"
     -- it is left uncached and counted so the next run retries it. 429 is
     the server asking us to slow down and is retried like a 5xx.
+
+    `split_on_timeouts` > 0: after that many read timeouts (not
+    necessarily in a row: a 503 between two of them is the same overloaded
+    request) the attempt ends at once, marked for _fetch_block_guarded to
+    ask for the same span in smaller pieces (see SPLIT_PIECE_SECONDS). An
+    attempt that ends with even one timeout is marked the same way.
+    Nothing is counted as given up here in those cases.
     """
+    _split_state.timed_out = False
+    timeouts = 0
     payload = {
         "SID": sid,
         "DID": did,
@@ -734,6 +820,12 @@ def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df
             except Exception as exc:
                 last_exc = exc
                 status = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(exc, requests.exceptions.Timeout):
+                    timeouts += 1
+                if split_on_timeouts and timeouts >= split_on_timeouts:
+                    note_server_failure()
+                    _split_state.timed_out = True
+                    return [], "", True
                 retry_after = _retry_after_seconds(exc) if status in (429, 503) else None
                 if retry_after is not None and throttled < THROTTLE_WAITS_PER_ATTEMPT:
                     # The server's queue is full and it said when to come
@@ -763,6 +855,9 @@ def _fetch_block(session, urls: list[str], headers: dict, sid: str, did: str, df
         if host_idx < len(urls) - 1:
             print(f"      ! {url} failed after {attempts_here} attempts ({last_exc}); "
                   f"trying alternate host {urls[host_idx + 1]} (SID={sid}, DID={did}, DF={df_code})")
+    if split_on_timeouts and timeouts:
+        _split_state.timed_out = True
+        return [], "", True
     hosts_tried = f"{len(urls)} host(s)" if len(urls) > 1 else "1 host"
     rid = _request_id(getattr(last_exc, "response", None))
     print(f"      ! data_acquire failed on {hosts_tried} after {max_attempts} attempts each "
@@ -815,7 +910,7 @@ _inflight: dict[Path, threading.Lock] = {}
 
 
 def _fetch_block_guarded(session, urls, headers, sid, did, df_code, b0, b1, downsample,
-                         max_attempts, base_sleep, path, now_unix):
+                         max_attempts, base_sleep, path, now_unix, window=None):
     """_fetch_block plus the cache write, under the block's in-process
     lock: re-checks the disk after acquiring it (when cache reads are
     allowed -- see _cache_read_allowed), so a block another thread just
@@ -833,8 +928,19 @@ def _fetch_block_guarded(session, urls, headers, sid, did, df_code, b0, b1, down
             if loaded is not None:
                 rows, field = loaded
                 return rows, field, False
+        splittable = (b1 - b0) > SPLIT_PIECE_SECONDS
         rows, field, failed = _fetch_block(session, urls, headers, sid, did, df_code,
-                                           b0, b1, downsample, max_attempts, base_sleep)
+                                           b0, b1, downsample, max_attempts, base_sleep,
+                                           split_on_timeouts=SPLIT_AFTER_TIMEOUTS if splittable else 0)
+        if failed and splittable and getattr(_split_state, "timed_out", False):
+            print(f"      ! data_acquire timed out for the whole block; "
+                  f"asking again in {SPLIT_PIECE_SECONDS // 3600} h pieces (SID={sid}, DID={did}, DF={df_code}, "
+                  f"{_unix_to_api_datetime(b0)} -> {_unix_to_api_datetime(b1)})")
+            rows, field, failed, whole = _fetch_block_in_pieces(
+                session, urls, headers, sid, did, df_code, b0, b1, downsample,
+                max_attempts, base_sleep, window=window)
+            if not whole:
+                path = None  # only the pieces inside the window were asked for
         if path is not None and not failed and b1 <= now_unix:
             try:
                 _write_block(path, rows, field)
@@ -928,7 +1034,8 @@ def fetch_data_v3(
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="block") as pool:
             futures = {
                 pool.submit(_fetch_block_guarded, session, urls, headers, site, did, str(df_code),
-                            b0, b1, downsample, max_attempts, base_sleep, path, now_unix): i
+                            b0, b1, downsample, max_attempts, base_sleep, path, now_unix,
+                            (start_unix, end_unix)): i
                 for i, b0, b1, path, site in pending
             }
             try:
