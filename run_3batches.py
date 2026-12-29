@@ -40,6 +40,8 @@ os.environ.setdefault("MAX_API_WORKERS", "1")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 from main import generate_bridge_docx, read_bridges_txt
+from influence_lines import stage_onedrive_influence_lines
+from pilot_measurements import measurement_source
 
 BASE_DIR = Path(__file__).parent
 BATCHES_DIR = BASE_DIR / "batches"
@@ -70,17 +72,8 @@ def log(log_path: Path, msg: str) -> None:
 
 
 def phase1_bridges(batch_num: int, log_path: Path, resume: bool) -> tuple[list[str], list[str]]:
-    regions = BATCHES[batch_num]
-    session, csrftoken = None, ""
-    try:
-        from bridge_info import resensys_login
-        session, csrftoken = resensys_login()
-        log(log_path, "  Resensys login OK (shared session)")
-    except Exception as exc:
-        log(log_path, f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
-
-    done, failed = [], []
-    for region in regions:
+    region_inputs = {}
+    for region in BATCHES[batch_num]:
         bridges_file = REGIONS_DIR / f"region_{region}.txt"
         if not bridges_file.exists():
             log(log_path, f"\n  ! {region}: {bridges_file} not found, skipping region")
@@ -89,14 +82,29 @@ def phase1_bridges(batch_num: int, log_path: Path, resume: bool) -> tuple[list[s
         if not code_names:
             log(log_path, f"\n  ! {region}: no bridges found in {bridges_file}")
             continue
+        region_inputs[region] = code_names
+    pending = [
+        code for region, codes in region_inputs.items() for code in codes
+        if not resume or not (OUT_ROOT / region / f"{code}.docx").exists()
+    ]
+    source_lines = stage_onedrive_influence_lines(pending, OUT_ROOT)
+    session, csrftoken = None, ""
+    if measurement_source() == "api":
+        try:
+            from bridge_info import resensys_login
+            session, csrftoken = resensys_login()
+            log(log_path, "  Resensys login OK (shared session)")
+        except Exception as exc:
+            log(log_path, f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
 
+    done, failed = [], []
+    for region, code_names in region_inputs.items():
         out_dir = OUT_ROOT / region
         out_dir.mkdir(parents=True, exist_ok=True)
         log(log_path, f"\n=== Phase 1 [{region}]: {len(code_names)} bridges -> {out_dir} ===")
 
         for idx, code_name in enumerate(code_names, start=1):
-            out_path = out_dir / f"{code_name}.docx"
-            if resume and out_path.exists():
+            if code_name not in source_lines:
                 log(log_path, f"  [{idx}/{len(code_names)}] [skip] {code_name}.docx already exists")
                 done.append(code_name)
                 continue
@@ -113,6 +121,7 @@ def phase1_bridges(batch_num: int, log_path: Path, resume: bool) -> tuple[list[s
                     session=session,
                     csrftoken=csrftoken,
                     region_code=region,
+                    source_influence_lines=source_lines[code_name],
                 )
                 if result:
                     log(log_path, f"  [OK] {code_name} ({time.time() - t_bridge:.0f}s)")

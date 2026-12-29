@@ -49,7 +49,7 @@ import re
 import unicodedata
 from types import SimpleNamespace
 
-from resensys_hosts import API_ROOT
+from resensys_hosts import API_KEY, API_KEY_HEADER, API_ROOT
 from utils import round_value
 try:  # the shared batch module (report_batch.py); optional so this file runs on its own
     from report_batch import note_gave_up
@@ -78,7 +78,6 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # Load API key from secrets/.env (explicit path, not cwd-dependent).
 secrets_dir = Path(__file__).parent / "secrets"
 load_dotenv(secrets_dir / ".env")
-API_KEY = os.getenv("API_KEY")
 
 REQUEST_TIMEOUT = 60
 # The same kind of ladder as the data downloads (sensor_data): 5 attempts,
@@ -245,7 +244,7 @@ def check_status(did: str, *, endpoint: str, log_label: str,
             r = requests.post(
                 f"{API_ROOT}/{endpoint}",
                 headers={
-                    "X-API-Key": API_KEY,
+                    API_KEY_HEADER: API_KEY,
                     "Content-Type": "application/json"
                 },
                 json={"did": did},
@@ -274,6 +273,9 @@ def check_status(did: str, *, endpoint: str, log_label: str,
                 return {"ok": False, "error": f"upstream error: {error}"}
 
     if r.status_code != 200:
+        if r.status_code == 403 and "/staging/" in API_ROOT and "route is disabled" in r.text.lower():
+            return {"ok": False, "status_code": 403, "fetch_ok": False,
+                    "error": "Status route is unavailable in staging"}
         return {"ok": False, "status_code": r.status_code, "body": r.text}
 
     try:

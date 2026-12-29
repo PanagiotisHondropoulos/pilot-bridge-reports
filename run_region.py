@@ -44,6 +44,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
 import issue_log
+from pilot_measurements import add_source_argument
 from main import read_bridges_txt
 from run_bridge import EXTRA_SAVE_DIR, fetch_plan, generate_one, print_plan
 
@@ -200,7 +201,9 @@ def main() -> None:
                     help="Regen όλων των per-bridge .docx.")
     ap.add_argument("--no-regional", action="store_true",
                     help="Παράλειψη Phase 2 (συνολικό regional report).")
+    add_source_argument(ap)
     args = ap.parse_args()
+    os.environ["PILOT_MEASUREMENT_SOURCE"] = args.measurement_source
     region_code = args.region.strip()
 
     BATCHES_DIR.mkdir(parents=True, exist_ok=True)

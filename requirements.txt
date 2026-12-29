@@ -2,9 +2,11 @@ requests>=2.31
 openpyxl>=3.1
 python-docx>=1.1
 python-dotenv>=1.0
-mysql-connector-python>=8.0
+mysql-connector-python>=9.2
 docxcompose>=2.0
 numpy
 pandas
 matplotlib
 scipy
+
+Pillow>=9.0

@@ -15,7 +15,8 @@ import sys as _bc_sys
 _BC_DIR = _bc_os.path.normpath(_bc_os.path.join(_bc_os.path.dirname(_bc_os.path.abspath(__file__)), "bridge_common"))
 if _BC_DIR not in _bc_sys.path:  # shared modules: see bridge_common/README.md
     _bc_sys.path.insert(0, _BC_DIR)
-from resensys_hosts import API_ROOT
+from pilot_measurements import active_database
+from resensys_hosts import API_KEY, API_KEY_HEADER, API_ROOT
 
 import json
 import os
@@ -61,7 +62,6 @@ except ImportError:
 # ---------------------------------------------------------------------------
 secrets_dir = Path(__file__).parent / "secrets"
 load_dotenv(secrets_dir / ".env")
-API_KEY = os.getenv("API_KEY")
 RESENSYS_API_ROOT = API_ROOT
 
 # Shared session for HTTP keep-alive (connection pooling)
@@ -352,7 +352,7 @@ def generate_accel_highrate_charts(
     Returns:
         tuple of (list of saved chart file paths, dict of 14:00 HPA values per sensor).
     """
-    if not API_KEY:
+    if active_database() is None and not API_KEY:
         print("  ! accel_highrate_charts: API_KEY not set, skipping")
         return [], {}
 

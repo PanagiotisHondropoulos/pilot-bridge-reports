@@ -10,7 +10,7 @@ import sys as _bc_sys
 _BC_DIR = _bc_os.path.normpath(_bc_os.path.join(_bc_os.path.dirname(_bc_os.path.abspath(__file__)), "bridge_common"))
 if _BC_DIR not in _bc_sys.path:  # shared modules: see bridge_common/README.md
     _bc_sys.path.insert(0, _BC_DIR)
-from resensys_hosts import API_ROOT
+from resensys_hosts import API_KEY, API_KEY_HEADER, API_ROOT
 
 import os
 import requests
@@ -21,10 +21,9 @@ from dotenv import load_dotenv
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 load_dotenv()
-API_KEY = os.getenv("API_KEY")
 
 resensys_header = {
-    "X-API-Key": API_KEY
+    API_KEY_HEADER: API_KEY
 }
 
 _device_type_cache: Dict[str, Dict] = {}

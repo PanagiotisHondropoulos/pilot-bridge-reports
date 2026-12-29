@@ -28,6 +28,8 @@ os.environ.setdefault("MAX_API_WORKERS", "1")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 from main import generate_bridge_docx, read_bridges_txt, PILOT_REPORTS_DIR
+from influence_lines import stage_onedrive_influence_lines
+from pilot_measurements import measurement_source
 
 BASE_DIR = Path(__file__).parent
 REGION = "ΑΜΘ"
@@ -58,23 +60,25 @@ def phase1_bridges(force: bool) -> tuple[list[str], list[str]]:
     if not code_names:
         log(f"No bridges found in {BRIDGES_FILE}")
         sys.exit(1)
+    pending = [code for code in code_names if force or not (OUT_DIR / f"{code}.docx").exists()]
+    source_lines = stage_onedrive_influence_lines(pending, OUT_DIR, region_code=REGION)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     log(f"=== Phase 1: {len(code_names)} AMTH bridges -> {OUT_DIR} ===")
 
     session, csrftoken = None, ""
-    try:
-        from bridge_info import resensys_login
-        session, csrftoken = resensys_login()
-        log("  Resensys login OK (shared session)")
-    except Exception as exc:
-        log(f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
+    if measurement_source() == "api":
+        try:
+            from bridge_info import resensys_login
+            session, csrftoken = resensys_login()
+            log("  Resensys login OK (shared session)")
+        except Exception as exc:
+            log(f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
 
     done, failed = [], []
     t0 = time.time()
     for idx, code_name in enumerate(code_names, start=1):
-        out_path = OUT_DIR / f"{code_name}.docx"
-        if out_path.exists() and not force:
+        if code_name not in source_lines:
             log(f"\n[{idx}/{len(code_names)}] [skip] {code_name}.docx already exists")
             done.append(code_name)
             continue
@@ -91,6 +95,7 @@ def phase1_bridges(force: bool) -> tuple[list[str], list[str]]:
                 session=session,
                 csrftoken=csrftoken,
                 region_code=REGION,
+                source_influence_lines=source_lines[code_name],
             )
             if result:
                 log(f"  [OK] {code_name} ({time.time() - t_bridge:.0f}s)")

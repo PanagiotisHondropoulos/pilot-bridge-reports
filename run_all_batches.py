@@ -33,6 +33,8 @@ os.environ.setdefault("MAX_API_WORKERS", "1")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
 from main import generate_bridge_docx, read_bridges_txt
+from influence_lines import stage_onedrive_influence_lines
+from pilot_measurements import measurement_source
 
 BASE_DIR = Path(__file__).parent
 BATCHES_DIR = BASE_DIR / "batches"
@@ -66,16 +68,18 @@ def run_batch(batch_num: int) -> int:
     if not code_names:
         log(log_path, f"No bridges found in {batch_file}")
         return 2
+    source_lines = stage_onedrive_influence_lines(code_names, OUT_ROOT)
 
     log(log_path, f"=== Batch {batch_num} started {time.strftime('%Y-%m-%d %H:%M:%S')}: {len(code_names)} bridges ===")
 
     session, csrftoken = None, ""
-    try:
-        from bridge_info import resensys_login
-        session, csrftoken = resensys_login()
-        log(log_path, "  Resensys login OK (shared session)")
-    except Exception as exc:
-        log(log_path, f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
+    if measurement_source() == "api":
+        try:
+            from bridge_info import resensys_login
+            session, csrftoken = resensys_login()
+            log(log_path, "  Resensys login OK (shared session)")
+        except Exception as exc:
+            log(log_path, f"  ! Resensys login failed (WLS charts will be skipped): {exc}")
 
     done, failed = [], []
     t0 = time.time()
@@ -94,6 +98,7 @@ def run_batch(batch_num: int) -> int:
                 session=session,
                 csrftoken=csrftoken,
                 region_code=region,
+                source_influence_lines=source_lines[code_name],
             )
             if result:
                 log(log_path, f"  [OK] {code_name} ({time.time() - t_bridge:.0f}s)")

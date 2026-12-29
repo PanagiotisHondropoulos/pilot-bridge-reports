@@ -46,6 +46,7 @@ if _BC_DIR not in sys.path:  # shared modules: see bridge_common/README.md
     sys.path.insert(0, _BC_DIR)
 
 import issue_log
+from pilot_measurements import add_source_argument, pilot_dated_metadata
 from bridge_info import build_tag_map, fetch_bridge
 from main import PILOT_REPORTS_DIR, generate_bridge_docx, safe_filename
 
@@ -69,7 +70,7 @@ def fetch_plan(code_name: str) -> dict | None:
     pilot window, sensor count. Returns None on fetch failure (an issue
     is recorded here)."""
     try:
-        data = fetch_bridge(code_name)
+        data = pilot_dated_metadata(code_name, fetch_bridge(code_name))
     except Exception as exc:
         issue_log.add_issue("fetch_failed", bridge=code_name, error=f"{type(exc).__name__}: {exc}")
         return None
@@ -197,7 +198,9 @@ def main() -> None:
                     help="Τύπωσε το πλάνο χωρίς sensor data και χωρίς να γράψει αρχεία.")
     ap.add_argument("--force", action="store_true",
                     help="Regen ακόμα κι αν το .docx υπάρχει ήδη.")
+    add_source_argument(ap)
     args = ap.parse_args()
+    os.environ["PILOT_MEASUREMENT_SOURCE"] = args.measurement_source
 
     code_name = args.code_name.strip()
     issue_log.clear_issues()

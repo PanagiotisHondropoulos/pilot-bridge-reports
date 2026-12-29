@@ -175,8 +175,10 @@ def _create_wls_chart(df: pd.DataFrame, sensor: dict, output_dir: Path) -> Path 
 def generate_wls_charts(
     sensors: list,
     graphs_dir: Path,
-    session: requests.Session,
-    csrftoken: str,
+    session: requests.Session | None = None,
+    csrftoken: str = "",
+    *,
+    read_samples=None,
 ) -> list[Path]:
     """Fetch and chart all waterlevel sensors. Returns list of saved chart paths."""
     wls_sensors = [
@@ -191,7 +193,12 @@ def generate_wls_charts(
     print(f"  Generating WLS raw charts for {len(wls_sensors)} sensor(s)...")
     charts = []
     for sensor in wls_sensors:
-        df = _fetch_wls_data(sensor, session, csrftoken)
+        if read_samples is not None:
+            df = pd.DataFrame(read_samples(sensor), columns=["time", "value"])
+            if not df.empty:
+                df["time"] = pd.to_datetime(df["time"], utc=True).dt.tz_convert("Europe/Athens")
+        else:
+            df = _fetch_wls_data(sensor, session, csrftoken)
         if df is not None and not df.empty:
             chart_path = _create_wls_chart(df, sensor, graphs_dir)
             if chart_path:
